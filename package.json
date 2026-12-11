@@ -1,0 +1,10 @@
+{
+  "name": "weytzeug-chess-engine",
+  "version": "0.5.0-beta",
+  "private": false,
+  "type": "module",
+  "description": "Weytzeug Chess Engine, BETA v0.5",
+  "scripts": {
+    "test": "node --input-type=module -e \"import('./engine/perft-tests.js').then(m => console.log(m.runAllWGETests()))\""
+  }
+}

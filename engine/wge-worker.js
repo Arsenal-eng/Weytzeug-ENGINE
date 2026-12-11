@@ -1,0 +1,91 @@
+import { WGE } from './wge.js';
+
+function analyzeMove(beforeFen, afterFen, uci, options={}) {
+  // Compare both candidates from the SAME root position and side-to-move.
+  // This avoids mixing evaluations from opposite perspectives or different
+  // post-move positions, which made small search-depth differences misleading.
+  if(!WGE.legalMoves(beforeFen).some(move=>move.uci===uci))
+    return {kind:'unclear',lossCp:0,detail:'Ход для анализа не найден среди легальных ходов.'};
+
+  const tiers=[
+    {depth:4,maxDepth:4,maxNodes:180000,timeMs:3200},
+    {depth:5,maxDepth:5,maxNodes:320000,timeMs:4800}
+  ];
+  let best=null, played=null, tierUsed=0;
+  for(let tier=0;tier<tiers.length;tier++) {
+    tierUsed=tier+1;
+    const limits=tiers[tier];
+    best=WGE.bestMove(beforeFen,{...limits,useBook:false,fastMode:true});
+    played=WGE.bestMove(beforeFen,{...limits,useBook:false,fastMode:true,searchMoves:[uci]});
+
+    // Never compare scores from different completed depths. If either search
+    // stopped early, retry both at the same completed depth with the stronger
+    // budget; otherwise keep the result explicitly uncertain.
+    const commonDepth=Math.min(best.depth,played.depth);
+    if(commonDepth>=3 && best.depth!==played.depth) {
+      const matched={...limits,depth:commonDepth,maxDepth:commonDepth};
+      best=WGE.bestMove(beforeFen,{...matched,useBook:false,fastMode:true});
+      played=WGE.bestMove(beforeFen,{...matched,useBook:false,fastMode:true,searchMoves:[uci]});
+    }
+    if(best.depth>=3 && best.depth===played.depth) break;
+  }
+  if(!best || !played || !best.depth || !played.depth)
+    return {kind:'unclear',lossCp:0,detail:'Недостаточно данных поиска.'};
+
+  const depth=Math.min(best.depth,played.depth);
+  const diagnostics={bestMove:best.move,playedMove:uci,depth,
+    depthBefore:best.depth,depthAfter:played.depth,
+    nodesBefore:best.nodes,nodesAfter:played.nodes,analysisTier:tierUsed};
+  if(best.depth!==played.depth || depth<3)
+    return {kind:'unclear',lossCp:0,...diagnostics,
+      detail:'Поиск не смог сравнить варианты на одинаковой глубине (до: '+best.depth+', сыгранный ход: '+played.depth+'). Оценка не выставлена.'};
+
+  // Both scores are now from the mover's perspective at the same root.
+  const lossCp=Math.max(0,Math.min(30000,best.score-played.score));
+  const isBest=best.move===uci;
+  const isPreliminary=depth===3;
+  if(isPreliminary && !isBest && lossCp>80)
+    return {kind:'unclear',lossCp,...diagnostics,
+      detail:'Предварительная оценка на глубине 3 слишком нестабильна для вердикта. Потеря: '+(lossCp/100).toFixed(2)+' пешки.'};
+
+  let kind;
+  if(isBest) kind='best';
+  else if(isPreliminary && lossCp<=35) kind='excellent';
+  else if(isPreliminary) kind='good';
+  else if(lossCp<=20) kind='excellent';
+  else if(lossCp<=50) kind='good';
+  else if(lossCp<=100) kind='inaccuracy';
+  else if(lossCp<=250) kind='mistake';
+  else kind='blunder';
+
+  let detail='Потеря относительно лучшего найденного хода: '+(lossCp/100).toFixed(2)+' пешки. Лучший вариант WGE: '+best.move+'.';
+  detail+=(isPreliminary?' Предварительная оценка.':'')+' Глубина: '+best.depth+'/'+played.depth+'; узлы: '+best.nodes+'/'+played.nodes+'; этап: '+tierUsed+'/2.';
+  if(!isBest && lossCp<=15 && depth>=4) {
+    const sacrifice=WGE.analyzeSacrifice(beforeFen,uci,
+      {depth:5,timeMs:2600,maxNodes:140000,useBook:false,fastMode:true});
+    if(sacrifice && sacrifice.label==='brilliant-candidate' &&
+       sacrifice.materialLossCp>=300 && sacrifice.sacrificeCp>=300 &&
+       sacrifice.searchVsBaselineCp>=-20) {
+      kind='brilliant';
+      detail='Brilliant: реальная жертва не менее лёгкой фигуры, лучший ответ соперника принимает её, а поиск подтверждает компенсацию. Лучший вариант WGE: '+best.move+'.';
+    }
+  }
+  return {kind,lossCp,...diagnostics,detail};
+}
+
+self.onmessage = event => {
+  try {
+    const data=event.data||{};
+    if(data.kind==='analyzeMove') {
+      self.postMessage({type:'analysis',result:analyzeMove(data.beforeFen,data.afterFen,data.uci,data.options||{})});
+      return;
+    }
+    const result = WGE.bestMove(data.fen, {
+      ...(data.options || {}),
+      onProgress: progress => self.postMessage({ type: 'progress', ...progress })
+    });
+    self.postMessage({ type: 'done', result });
+  } catch (error) {
+    self.postMessage({ type: 'done', error: error && error.message ? error.message : String(error) });
+  }
+};

@@ -1,0 +1,193 @@
+import { WGE } from './wge.js';
+
+// Canonical Chess Programming Wiki perft positions.
+// Counts are leaf nodes at each depth, not cumulative totals.
+export const PERFT_CASES = [
+  {
+    name: 'Start position',
+    fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    expected: [20, 400, 8902, 197281]
+  },
+  {
+    name: 'Kiwipete',
+    fen: 'r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1',
+    expected: [48, 2039, 97862]
+  },
+  {
+    name: 'Position 3: en-passant and rook ending',
+    fen: '8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1',
+    expected: [14, 191, 2812]
+  },
+  {
+    name: 'Position 4: promotions and discovered checks',
+    fen: 'r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1',
+    expected: [6, 264, 9467]
+  },
+  {
+    name: 'Position 5: tactical middlegame',
+    fen: 'rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8',
+    expected: [44, 1486, 62379]
+  },
+  {
+    name: 'Position 6: middlegame',
+    fen: 'r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10',
+    expected: [46, 2079, 89890]
+  }
+];
+
+function requireTest(condition, message) {
+  if (!condition) throw new Error('WGE test failed: ' + message);
+}
+
+export function runPerftSuite(engine = WGE) {
+  const results = [];
+  for (const test of PERFT_CASES) {
+    const actual = [];
+    for (let depth = 1; depth <= test.expected.length; depth++) {
+      actual.push(engine.perft(engine.position(test.fen), depth));
+    }
+    const passed = actual.every((count, i) => count === test.expected[i]);
+    results.push({ name: test.name, expected: test.expected, actual, passed });
+    requireTest(passed, test.name + ': expected ' +
+      test.expected.join('/') + ', received ' + actual.join('/'));
+  }
+  return results;
+}
+
+export function runSpecialMoveTests(engine = WGE) {
+  const uciMoves = fen => engine.legalMoves(fen).map(move => move.uci);
+
+  const castleFen = 'r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1';
+  const castleMoves = uciMoves(castleFen);
+  requireTest(castleMoves.includes('e1g1'), 'white kingside castling is missing');
+  requireTest(castleMoves.includes('e1c1'), 'white queenside castling is missing');
+
+  const attackedCastleFen = 'r3k2r/8/8/8/8/5r2/8/R3K2R w KQkq - 0 1';
+  const attackedCastleMoves = uciMoves(attackedCastleFen);
+  requireTest(!attackedCastleMoves.includes('e1g1'),
+    'castling through an attacked f1 square must be illegal');
+
+  const legalEpFen = '7k/8/8/3pP3/8/8/8/4K3 w - d6 0 1';
+  requireTest(uciMoves(legalEpFen).includes('e5d6'),
+    'legal en-passant capture e5d6 is missing');
+
+  const pinnedEpFen = 'k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 1';
+  requireTest(!uciMoves(pinnedEpFen).includes('e5d6'),
+    'en-passant exposing the king to a rook must be illegal');
+
+  const promotionFen = '7k/P7/8/8/8/8/8/7K w - - 0 1';
+  const promotionMoves = uciMoves(promotionFen);
+  for (const suffix of ['q', 'r', 'b', 'n']) {
+    requireTest(promotionMoves.includes('a7a8' + suffix),
+      'promotion to ' + suffix + ' is missing');
+  }
+
+  return {
+    passed: true,
+    checks: [
+      'both castling sides',
+      'castling through check rejected',
+      'legal en-passant',
+      'en-passant discovered-check rejection',
+      'all four promotion choices'
+    ]
+  };
+}
+
+
+export function runGameStatusTests(engine = WGE) {
+  const start='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+  const half50='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 100 51';
+  const half75='rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 150 76';
+  const mate75='7k/6Q1/6K1/8/8/8/8/8 b - - 150 1';
+  const stalemate='7k/5Q2/6K1/8/8/8/8/8 b - - 150 1';
+  const bareKings='7k/8/8/8/8/8/8/7K w - - 0 1';
+  const cases=[
+    ['ordinary position',engine.gameStatus(start).status==='ongoing'],
+    ['threefold repetition is claimable, not automatic',engine.gameStatus(start,[start,start]).claimableDraws.includes('threefold-repetition')&&!engine.gameStatus(start,[start,start]).terminal],
+    ['fivefold repetition is automatic',engine.gameStatus(start,[start,start,start,start]).reason==='fivefold-repetition'],
+    ['50-move rule is claimable',engine.gameStatus(half50).claimableDraws.includes('fifty-move-rule')&&!engine.gameStatus(half50).terminal],
+    ['75-move rule is automatic',engine.gameStatus(half75).reason==='seventy-five-move-rule'],
+    ['checkmate takes precedence over 75-move rule',engine.gameStatus(mate75).status==='checkmate'],
+    ['stalemate takes precedence over 75-move rule',engine.gameStatus(stalemate).status==='stalemate'],
+    ['bare kings are insufficient material',engine.gameStatus(bareKings).reason==='insufficient-material'],
+    ['root search stops at automatic 75-move draw',engine.bestMove(half75,{depth:2,timeMs:1000,maxNodes:20000,useBook:false}).move===null],
+    ['root search can still choose mate instead of claiming 50 moves',engine.bestMove('7k/5Q2/6K1/8/8/8/8/8 w - - 100 1',{depth:2,timeMs:1500,maxNodes:30000,useBook:false}).score>29000]
+  ];
+  for(const [name,passed] of cases)requireTest(passed,name);
+  return {passed:true,checks:cases.map(([name])=>name)};
+}
+
+
+export function runMaterialStrategyTests(engine = WGE) {
+  const ahead='7k/p7/8/8/8/8/7K/R7 w - - 0 1';
+  const behind='q6k/p7/8/8/8/8/7K/R7 w - - 0 1';
+  const equal='7k/8/8/8/8/8/7K/r5R1 w - - 0 1';
+  const aheadResult=engine.analyzeExchangeStrategy(ahead,'a1a7');
+  const behindResult=engine.analyzeExchangeStrategy(behind,'a1a7');
+  const equalResult=engine.analyzeExchangeStrategy(equal,'g1a1');
+  const cases=[
+    ['material lead activates simplification preference',!!aheadResult&&aheadResult.mode==='simplify'&&aheadResult.materialBalance>=300&&aheadResult.orderBonus>0],
+    ['material deficit activates complication preference',!!behindResult&&behindResult.mode==='complicate'&&behindResult.materialBalance<=-300&&behindResult.orderBonus<0],
+    ['equal material keeps neutral exchange policy',!!equalResult&&equalResult.mode==='neutral'&&equalResult.orderBonus===0],
+    ['exchange diagnostics do not mutate static evaluation',(()=>{
+      const before=engine.evaluate(engine.position(ahead));
+      engine.analyzeExchangeStrategy(ahead,'a1a7');
+      const after=engine.evaluate(engine.position(ahead));
+      return before===after;
+    })()]
+  ];
+  for(const [name,passed] of cases)requireTest(passed,name);
+  return {passed:true,checks:cases.map(([name])=>name),samples:{ahead:aheadResult,behind:behindResult,equal:equalResult}};
+}
+
+export function runPositionalExchangeTests(engine = WGE) {
+  const central='7k/8/8/8/q7/8/8/R6K w - - 0 1';
+  const corner='q6k/8/8/8/8/8/8/R6K w - - 0 1';
+  const centralIntel=engine.analyzeExchangeStrategy(central,'a1a4');
+  const cornerIntel=engine.analyzeExchangeStrategy(corner,'a1a8');
+  const cases=[
+    ['PEI exposes activity, structure and phase diagnostics',
+      !!centralIntel&&Number.isFinite(centralIntel.positionalDelta)&&
+      Number.isFinite(centralIntel.pawnStructureDelta)&&Number.isFinite(centralIntel.phaseChange)],
+    ['a centrally placed queen receives a stronger exchange priority than an edge queen',
+      !!centralIntel&&!!cornerIntel&&centralIntel.victimActivity>cornerIntel.victimActivity&&
+      centralIntel.positionalDelta>cornerIntel.positionalDelta],
+    ['PEI ordering adjustment stays within its documented bound',
+      !!centralIntel&&Math.abs(centralIntel.positionalDelta)<=1800]
+  ];
+  for(const [name,passed] of cases)requireTest(passed,name);
+  return {passed:true,checks:cases.map(([name])=>name),samples:{central:centralIntel,corner:cornerIntel}};
+}
+
+export function runDefensiveTacticalTests(engine = WGE) {
+  const counterThreat='q6k/8/8/8/8/1n6/8/R6K w - - 0 1';
+  const noPressure='7k/8/8/8/8/8/8/R6K w - - 0 1';
+  const extensionFen='r6k/8/8/8/4B3/8/8/Q6K w - - 0 1';
+  const extensionSearch=engine.bestMove(extensionFen,{depth:2,timeMs:1500,maxNodes:50000,useBook:false,searchMoves:['e4c6']});
+  const report=engine.analyzeDefenseThreats(counterThreat);
+  const quiet=engine.analyzeDefenseThreats(noPressure);
+  const hasRookQueenThreat=report.threats.some(item=>
+    item.defender==='a1'&&item.piece==='r'&&item.pressureSource==='b3'&&
+    item.target==='a8'&&item.targetPiece==='q');
+  const cases=[
+    ['detects a pressured rook counterattacking an enemy queen',hasRookQueenThreat],
+    ['marks concrete counter-threat positions as extension-eligible',report.extensionEligible===true],
+    ['does not invent a counter-threat when the rook is not attacked',quiet.extensionEligible===false&&quiet.threats.length===0],
+    ['search actually uses the bounded extension after a counter-threat is created',extensionSearch.defenseExtensions>0&&extensionSearch.depth>=2],
+    ['diagnostic reports do not mutate the source position',engine.toFEN(engine.position(counterThreat))===counterThreat]
+  ];
+  for(const [name,passed] of cases)requireTest(passed,name);
+  return {passed:true,checks:cases.map(([name])=>name),sample:report};
+}
+
+export function runAllWGETests(engine = WGE) {
+  return {
+    perft: runPerftSuite(engine),
+    specialMoves: runSpecialMoveTests(engine),
+    gameStatus: runGameStatusTests(engine),
+    materialStrategy: runMaterialStrategyTests(engine),
+    positionalExchange: runPositionalExchangeTests(engine),
+    defensiveTactics: runDefensiveTacticalTests(engine)
+  };
+}

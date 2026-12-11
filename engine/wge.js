@@ -1,0 +1,1533 @@
+import { BLACK_OPENING_LINES } from './black-openings.js';
+/*
+ * WannaChess Gambit Engine (WGE) - independent classical chess core
+ * Original implementation; no Stockfish source or NNUE weights used.
+ * API: import { WGE } from './wge.js'
+ */
+const FILES = 'abcdefgh';
+const VALUES = { p:100, n:320, b:335, r:500, q:900, k:0 };
+const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+const KNIGHT = [-33,-31,-18,-14,14,18,31,33];
+const BISHOP = [-17,-15,15,17];
+const ROOK = [-16,-1,1,16];
+const KING = [...BISHOP, ...ROOK];
+const inside = s => (s & 0x88) === 0;
+const colorOf = p => p === '.' ? null : p === p.toUpperCase() ? 'w' : 'b';
+const enemy = c => c === 'w' ? 'b' : 'w';
+const sqName = s => FILES[s & 7] + (8 - (s >> 4));
+const parseSq = s => (8 - Number(s[1])) * 16 + FILES.indexOf(s[0]);
+
+function position(fen = START_FEN) {
+  const [placement, turn, castle, ep, half, full] = fen.split(' ');
+  const board = Array(128).fill('.');
+  placement.split('/').forEach((rank, r) => {
+    let f = 0;
+    for (const ch of rank) {
+      if (/\d/.test(ch)) f += Number(ch);
+      else board[r * 16 + f++] = ch;
+    }
+  });
+  return { board, turn, castle: castle === '-' ? '' : castle,
+    ep: ep === '-' ? -1 : parseSq(ep), half: +half || 0, full: +full || 1 };
+}
+function clone(p) { return { board:p.board.slice(), turn:p.turn, castle:p.castle, ep:p.ep, half:p.half, full:p.full }; }
+function attacked(p, sq, by) {
+  const b = p.board;
+  const pawnSource = by === 'w' ? 16 : -16;
+  for (const d of [-1,1]) { const s=sq+pawnSource+d; if (inside(s) && b[s] === (by==='w'?'P':'p')) return true; }
+  for (const d of KNIGHT) { const s=sq+d; if (inside(s) && b[s] === (by==='w'?'N':'n')) return true; }
+  for (const [dirs, chars] of [[BISHOP,'bq'],[ROOK,'rq']]) for (const d of dirs) {
+    for (let s=sq+d; inside(s); s+=d) {
+      const pc=b[s]; if (pc!=='.') { if (colorOf(pc)===by && chars.includes(pc.toLowerCase())) return true; break; }
+    }
+  }
+  for (const d of KING) { const s=sq+d; if (inside(s) && b[s] === (by==='w'?'K':'k')) return true; }
+  return false;
+}
+function kingSquare(p, c) { return p.board.findIndex(x => x === (c==='w'?'K':'k')); }
+function inCheck(p,c=p.turn) { const k=kingSquare(p,c); return k>=0 && attacked(p,k,enemy(c)); }
+
+function pseudo(p, capturesOnly=false) {
+  const b=p.board, c=p.turn, out=[];
+  const add=(from,to,promo=null,flags='')=>out.push({from,to,promo,flags});
+  for (let s=0;s<128;s++) {
+    if (!inside(s)) { s+=7; continue; }
+    const pc=b[s]; if (pc==='.' || colorOf(pc)!==c) continue;
+    const t=pc.toLowerCase(), dir=c==='w'?-16:16;
+    if (t==='p') {
+      for (const df of [-1,1]) {
+        const to=s+dir+df;
+        if (inside(to) && ((b[to]!=='.' && colorOf(b[to])!==c) || to===p.ep)) {
+          const promo=(to>>4)===(c==='w'?0:7);
+          for (const pr of (promo?['q','r','b','n']:[null])) add(s,to,pr,to===p.ep?'ep':'');
+        }
+      }
+      if (!capturesOnly && b[s+dir]==='.') {
+        const to=s+dir, promo=(to>>4)===(c==='w'?0:7);
+        for (const pr of (promo?['q','r','b','n']:[null])) add(s,to,pr);
+        const two=s+2*dir;
+        if ((s>>4)===(c==='w'?6:1) && b[two]==='.') add(s,two,null,'double');
+      }
+    } else {
+      const dirs=t==='n'?KNIGHT:t==='b'?BISHOP:t==='r'?ROOK:t==='q'?[...BISHOP,...ROOK]:KING;
+      for (const d of dirs) {
+        let to=s+d;
+        while(inside(to)) {
+          if (b[to]==='.') { if(!capturesOnly) add(s,to); }
+          else { if(colorOf(b[to])!==c) add(s,to); break; }
+          if(t==='n'||t==='k') break;
+          to+=d;
+        }
+      }
+      if (t==='k' && !capturesOnly && !inCheck(p,c)) {
+        const home=c==='w'?116:4, rank=c==='w'?112:0;
+        if (s===home && p.castle.includes(c==='w'?'K':'k') && b[rank+5]==='.' && b[rank+6]==='.' && b[rank+7]===(c==='w'?'R':'r') && !attacked(p,rank+5,enemy(c)) && !attacked(p,rank+6,enemy(c))) add(s,rank+6,null,'castleK');
+        if (s===home && p.castle.includes(c==='w'?'Q':'q') && b[rank+1]==='.' && b[rank+2]==='.' && b[rank+3]==='.' && b[rank]===(c==='w'?'R':'r') && !attacked(p,rank+3,enemy(c)) && !attacked(p,rank+2,enemy(c))) add(s,rank+2,null,'castleQ');
+      }
+    }
+  }
+  return out;
+}
+function make(p,m) {
+  const n=clone(p), b=n.board, pc=b[m.from], target=b[m.to], c=p.turn;
+  b[m.from]='.'; b[m.to]=m.promo ? (c==='w'?m.promo.toUpperCase():m.promo) : pc;
+  if(m.flags==='ep') b[m.to+(c==='w'?16:-16)]='.';
+  if(m.flags==='castleK') { const r=c==='w'?112:0; b[r+5]=b[r+7]; b[r+7]='.'; }
+  if(m.flags==='castleQ') { const r=c==='w'?112:0; b[r+3]=b[r]; b[r]='.'; }
+  if(pc.toLowerCase()==='k') n.castle=n.castle.replace(c==='w'?/[KQ]/g:/[kq]/g,'');
+  if(m.from===112||m.to===112) n.castle=n.castle.replace('Q','');
+  if(m.from===119||m.to===119) n.castle=n.castle.replace('K','');
+  if(m.from===0||m.to===0) n.castle=n.castle.replace('q','');
+  if(m.from===7||m.to===7) n.castle=n.castle.replace('k','');
+  n.ep=m.flags==='double'?(m.from+m.to)>>1:-1;
+  n.half=(pc.toLowerCase()==='p'||target!=='.'||m.flags==='ep')?0:p.half+1;
+  n.full=p.full+(c==='b'?1:0); n.turn=enemy(c);
+  return n;
+}
+function legal(p) { return pseudo(p).filter(m=>!inCheck(make(p,m),p.turn)); }
+function uci(m) { return sqName(m.from)+sqName(m.to)+(m.promo||''); }
+function insufficientMaterial(p) {
+  let pawns=0,rooks=0,queens=0,knights=0,bishops=0,bishopColor=null,sameBishopColor=true;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=p.board[sq];
+    if(pc==='.')continue;
+    const type=pc.toLowerCase();
+    if(type==='p')pawns++;
+    else if(type==='r')rooks++;
+    else if(type==='q')queens++;
+    else if(type==='n')knights++;
+    else if(type==='b') {
+      bishops++;
+      const color=((sq&7)+(sq>>4))&1;
+      if(bishopColor===null)bishopColor=color;
+      else if(color!==bishopColor)sameBishopColor=false;
+    }
+  }
+  if(pawns||rooks||queens)return false;
+  const minors=knights+bishops;
+  if(minors<=1)return true;
+  return knights===0&&sameBishopColor;
+}
+function gamePhase(p) {
+  let phase=0, queens=0, rooks=0, minors=0;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=p.board[sq];
+    if(pc==='.')continue;
+    const type=pc.toLowerCase();
+    if(type==='q'){phase+=4;queens++;}
+    else if(type==='r'){phase+=2;rooks++;}
+    else if(type==='b'||type==='n'){phase++;minors++;}
+  }
+  return {phase:Math.min(24,phase),queens,rooks,minors};
+}
+function zugzwangSensitive(p) {
+  const info=gamePhase(p);
+  return info.queens===0 && info.rooks<=2 && info.minors<=4;
+}
+function evaluate(p) {
+  if(insufficientMaterial(p))return 0;
+  let score=0;
+  const phaseInfo=gamePhase(p), phase=phaseInfo.phase, endgameWeight=(24-phase)/24;
+  const developed={w:0,b:0};
+  const minorActivity={w:0,b:0};
+  const centralInfluence={w:0,b:0};
+  const centralPawns={w:[],b:[]};
+  const pawns={w:[],b:[]};
+  let closedCenter=false;
+  for(const c of ['w','b']) {
+    const dir=c==='w'?-16:16;
+    for(const file of [3,4]) for(let row=2;row<=5;row++) {
+      const pc=p.board[row*16+file];
+      if(pc===(c==='w'?'P':'p') && p.board[row*16+file+dir]===(c==='w'?'p':'P')) closedCenter=true;
+    }
+  }
+  for(let s=0;s<128;s++) {
+    if(!inside(s)){s+=7;continue;}
+    const pc=p.board[s]; if(pc==='.')continue;
+    const c=colorOf(pc), sign=c==='w'?1:-1, t=pc.toLowerCase(), row=s>>4, file=s&7;
+    const advance=c==='w'?6-row:row-1;
+    let positional=0;
+    if(t==='p') {
+      positional=advance*3-Math.abs(3.5-file)*1.5;
+      if((file===3||file===4)&&(row===3||row===4)) {
+        positional+=36; centralPawns[c].push(s);
+      } else if((file===2||file===5)&&(row===3||row===4)) positional+=9;
+      if(file===0||file===7) positional-=Math.max(0,advance-1)*(closedCenter?9:5);
+      else if(file===1||file===6) positional-=Math.max(0,advance-2)*(closedCenter?5:2);
+      pawns[c].push({file,advance});
+    }
+    if(t==='n'||t==='b') {
+      positional=12-(Math.abs(3.5-file)+Math.abs(3.5-(7-row)))*2;
+      const home=c==='w'?(t==='n'?[113,118]:[114,117]):(t==='n'?[1,6]:[2,5]);
+      if(!home.includes(s)) { positional+=t==='n'?5:7; developed[c]++; }
+      // In the opening, knights on the a/h files are usually misplaced.
+      // Scale the penalty out as the position enters the endgame.
+      if(t==='n' && (file===0 || file===7))
+        positional-=24*phase/24;
+      // A developed knight is especially useful when it directly protects a
+      // threatened central pawn. This is a functional bonus, not a generic
+      // preference for knights over bishops.
+      if(t==='n' && !home.includes(s)) {
+        const protectedPawn=KNIGHT.some(d=>{
+          const target=s+d;
+          return inside(target) &&
+            p.board[target]===(c==='w'?'P':'p') &&
+            [3,4].includes(target&7) &&
+            [3,4].includes(target>>4) &&
+            attacked(p,target,enemy(c));
+        });
+        if(protectedPawn) positional+=20;
+      }
+    }
+    if(t==='r') positional=advance;
+    if(t==='q') positional=5-(Math.abs(3.5-file)+Math.abs(3.5-(7-row)))*1.5;
+    score+=sign*(VALUES[t]+positional);
+
+    // Minor-piece activity: count reachable squares and central influence.
+    // This rewards useful development rather than simply leaving the home rank.
+    if(t==='n'||t==='b') {
+      const dirs=t==='n'?KNIGHT:BISHOP;
+      let mobility=0;
+      for(const d of dirs) {
+        let target=s+d;
+        while(inside(target)) {
+          const occupant=p.board[target];
+          if(occupant==='.' || colorOf(occupant)!==c) {
+            mobility++;
+            const tf=target&7, tr=target>>4;
+            const df=Math.abs(tf-3.5), dr=Math.abs(tr-3.5);
+            if(df<=1.5&&dr<=1.5) {
+              const core=(df<=0.5&&dr<=0.5)?3:1.5;
+              centralInfluence[c]+=core*(occupant==='.'?1:0.65);
+            }
+          }
+          if(occupant!=='.'||t==='n') break;
+          target+=d;
+        }
+      }
+      minorActivity[c]+=Math.min(10,mobility);
+    }
+  }
+  // Reward a central pawn that is under attack but adequately defended.
+  // This helps the search value real support rather than random piece shuffling.
+  for(const c of ['w','b']) {
+    const sign=c==='w'?1:-1;
+    for(const psq of centralPawns[c]) {
+      if(attacked(p,psq,enemy(c))) score+=sign*(attacked(p,psq,c)?9:-18);
+    }
+    if(centralPawns[c].length>=2) score+=sign*12;
+    score+=sign*Math.min(20,developed[c]*4);
+    // Useful minor-piece mobility and control of the four central squares.
+    // The effect is phase-scaled so it does not distort simplified endings.
+    const activityScale=0.35+0.65*phase/24;
+    score+=sign*(minorActivity[c]*1.35+centralInfluence[c]*2.1)*activityScale;
+    for(const q of pawns[c]) if((q.file===0||q.file===7)&&q.advance>=3) {
+      if(!pawns[c].some(x=>Math.abs(x.file-q.file)===1)) score-=sign*4;
+    }
+  }
+  // Tactical awareness: modest penalty for attacked, undefended pieces.
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=p.board[sq];
+    if(pc==='.' || pc.toLowerCase()==='p' || pc.toLowerCase()==='k') continue;
+    const c=colorOf(pc), sign=c==='w'?1:-1, type=pc.toLowerCase();
+    if(attacked(p,sq,enemy(c)) && !attacked(p,sq,c))
+      score-=sign*Math.min(55,Math.round(VALUES[type]*0.11));
+  }
+  // Reward knights that create a real multi-piece fork threat.
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=p.board[sq];
+    if(pc!=='N' && pc!=='n') continue;
+    const c=colorOf(pc), sign=c==='w'?1:-1;
+    let targets=0;
+    for(let target=0;target<128;target++) {
+      if(!inside(target)){target+=7;continue;}
+      const victim=p.board[target];
+      if(victim==='.' || colorOf(victim)!==enemy(c)) continue;
+      const v=victim.toLowerCase();
+      if((v==='q'||v==='r'||v==='b'||v==='n') && pieceAttacksSquare(p.board,sq,target,pc)) targets++;
+    }
+    if(targets>=2) score+=sign*(targets>=3?32:18);
+  }
+  // Development lead matters: active minor pieces are more valuable when
+  // the opponent is still undeveloped. Kept modest to avoid empty shuffling.
+  score += (developed.w - developed.b) * 8 * phase/24;
+  // Small penalty when castling leaves the king's file without friendly pawns.
+  for(const c of ['w','b']) {
+    const sign=c==='w'?1:-1, ksq=kingSquare(p,c);
+    if(ksq<0) continue;
+    const row=ksq>>4, file=ksq&7, homeRow=c==='w'?7:0;
+    const noCastleRights=!(c==='w'?(p.castle.includes('K')||p.castle.includes('Q')):(p.castle.includes('k')||p.castle.includes('q')));
+    if(row===homeRow && (file===2||file===6) && noCastleRights) {
+      let ownPawn=false, enemyPawn=false;
+      for(let r=0;r<8;r++) { const pc=p.board[r*16+file]; if(pc===(c==='w'?'P':'p')) ownPawn=true; if(pc===(c==='w'?'p':'P')) enemyPawn=true; }
+      if(!ownPawn) score += sign*(enemyPawn?-5:-12);
+    }
+  }
+  // King shelter: when a king has castled or moved to a flank, nearby
+  // pawns are a real defensive resource. Reward an intact two-rank shelter
+  // modestly, scaled down as the position enters the endgame.
+  for(const c of ['w','b']) {
+    const sign=c==='w'?1:-1, ksq=kingSquare(p,c);
+    if(ksq<0)continue;
+    const row=ksq>>4, file=ksq&7;
+    const backRank=c==='w'?row>=6:row<=1;
+    if(!backRank || (file!==2 && file!==6))continue;
+    const forward=c==='w'?-1:1, firstRow=row+forward, secondRow=row+2*forward;
+    let shelterPenalty=0;
+    for(let df=-1;df<=1;df++) {
+      const f=file+df;
+      if(f<0||f>7)continue;
+      const first=firstRow>=0&&firstRow<8&&p.board[firstRow*16+f]===(c==='w'?'P':'p');
+      const second=secondRow>=0&&secondRow<8&&p.board[secondRow*16+f]===(c==='w'?'P':'p');
+      if(!first&&!second)shelterPenalty+=9;
+      else if(!first)shelterPenalty+=3;
+    }
+    score-=sign*shelterPenalty*phase/24;
+  }
+  // Passed pawns: phase-scaled value, king support and rule of the square.
+  const passedBonus=[0,0,5,10,20,36,60,75];
+  for(const c of ['w','b']) {
+    const sign=c==='w'?1:-1;
+    const ownKing=kingSquare(p,c), enemyKing=kingSquare(p,enemy(c));
+    for(let sq=0;sq<128;sq++) {
+      if(!inside(sq)){sq+=7;continue;}
+      if(p.board[sq] !== (c==='w'?'P':'p')) continue;
+      const row=sq>>4,file=sq&7;
+      let passed=true;
+      for(let enemySq=0;enemySq<128;enemySq++) {
+        if(!inside(enemySq)){enemySq+=7;continue;}
+        if(p.board[enemySq] !== (c==='w'?'p':'P')) continue;
+        const er=enemySq>>4, ef=enemySq&7;
+        if(Math.abs(ef-file)<=1 && (c==='w'?er<=row:er>=row)){passed=false;break;}
+      }
+      if(!passed)continue;
+      const advance=Math.min(7,c==='w'?6-row:row-1);
+      score+=sign*passedBonus[advance]*(1+endgameWeight*0.65);
+      const promotionSq=c==='w'?file:112+file;
+      const steps=c==='w'?row:7-row;
+      const enemyDistance=enemyKing<0?99:Math.max(Math.abs((enemyKing&7)-file),Math.abs((enemyKing>>4)-(promotionSq>>4)));
+      const enemyMovesBeforePromotion=p.turn===c?steps-1:steps;
+      if(enemyDistance>enemyMovesBeforePromotion)
+        score+=sign*(28+advance*5)*endgameWeight;
+      if(ownKing>=0) {
+        const kingToPawn=Math.max(Math.abs((ownKing&7)-file),Math.abs((ownKing>>4)-row));
+        if(kingToPawn<=3)score+=sign*(4-kingToPawn)*5*endgameWeight;
+      }
+    }
+  }
+  // In pawn endings the king is a fighting piece: centralize it and seek opposition.
+  for(const c of ['w','b']) {
+    const sign=c==='w'?1:-1, ksq=kingSquare(p,c);
+    if(ksq<0)continue;
+    const centerDistance=Math.abs(3.5-(ksq&7))+Math.abs(3.5-(ksq>>4));
+    score+=sign*(7-centerDistance)*5*endgameWeight;
+  }
+  const wk=kingSquare(p,'w'), bk=kingSquare(p,'b');
+  if(wk>=0&&bk>=0) {
+    const df=Math.abs((wk&7)-(bk&7)), dr=Math.abs((wk>>4)-(bk>>4));
+    const distance=Math.max(df,dr);
+    if((df===0||dr===0)&&(distance===2||distance===4)) {
+      const oppositionOwner=enemy(p.turn);
+      score+=(oppositionOwner==='w'?1:-1)*10*endgameWeight;
+    }
+  }
+  // Rooks and queens gain value from files cleared of friendly pawns.
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=p.board[sq], type=pc.toLowerCase();
+    if(pc==='.' || (type!=='r'&&type!=='q')) continue;
+    const c=colorOf(pc), sign=c==='w'?1:-1, file=sq&7, row=sq>>4;
+    let ownPawn=false, enemyPawn=false;
+    for(let r=0;r<8;r++) {
+      const onFile=p.board[r*16+file];
+      if(onFile===(c==='w'?'P':'p')) ownPawn=true;
+      if(onFile===(c==='w'?'p':'P')) enemyPawn=true;
+    }
+    if(!ownPawn) score+=sign*(type==='r'?(enemyPawn?12:22):(enemyPawn?3:6));
+    if(type==='r' && (c==='w'?row===1:row===6)) score+=sign*10;
+  }
+  // King-zone pressure: count distinct attacking pieces, weighted by type.
+  for(const c of ['w','b']) {
+    const sign=c==='w'?1:-1, ksq=kingSquare(p,c);
+    if(ksq<0) continue;
+    let pressure=0, attackers=0;
+    for(let from=0;from<128;from++) {
+      if(!inside(from)){from+=7;continue;}
+      const pc=p.board[from];
+      if(pc==='.' || colorOf(pc)!==enemy(c)) continue;
+      let hits=false;
+      for(let df=-1;df<=1&&!hits;df++) for(let dr=-1;dr<=1&&!hits;dr++) {
+        const target=ksq+df+dr*16;
+        if(inside(target) && pieceAttacksSquare(p.board,from,target,pc)) hits=true;
+      }
+      if(hits) {
+        attackers++;
+        const t=pc.toLowerCase();
+        pressure+=t==='q'?9:t==='r'?7:(t==='b'||t==='n')?5:2;
+      }
+    }
+    if(attackers>=2) score-=sign*Math.min(42,pressure)*(0.35+0.65*phase/24);
+  }
+  const side=p.turn, k=kingSquare(p,enemy(side));
+  if(k>=0) {
+    let pressure=0;
+    for(const m of pseudo(p,true)) if(Math.abs((m.to&7)-(k&7))<=2 && Math.abs((m.to>>4)-(k>>4))<=2) pressure+=3;
+    score+=(side==='w'?1:-1)*Math.min(18,pressure)*phase/24;
+  }
+  return p.turn==='w'?score:-score;
+}
+const MATE=30000;
+function hash(p) {
+  // Halfmove clock affects the 50-move draw rule, so it belongs in the TT key.
+  return p.board.join('')+' '+p.turn+' '+p.castle+' '+p.ep+' '+p.half;
+}
+const TT_MAX_ENTRIES=50000;
+function storeTT(tt,key,entry) {
+  // Map insertion order gives us a cheap bounded FIFO replacement policy.
+  if(tt.has(key)) tt.delete(key);
+  tt.set(key,entry);
+  if(tt.size>TT_MAX_ENTRIES) tt.delete(tt.keys().next().value);
+}
+function hasNullMoveMaterial(p) {
+  let minors=0;
+  for(let i=0;i<128;i++) {
+    if(!inside(i)){i+=7;continue;}
+    const pc=p.board[i];
+    if(pc==='.'||colorOf(pc)!==p.turn) continue;
+    const type=pc.toLowerCase();
+    if(type==='q'||type==='r') return true;
+    if(type==='b'||type==='n') minors++;
+  }
+  return minors>=2;
+}
+function makeNull(p) {
+  const n=clone(p);
+  n.turn=enemy(p.turn);
+  n.ep=-1;
+  n.half=p.half+1;
+  return n;
+}
+function searchTick(ctx) {
+  ctx.nodes++;
+  if(ctx.onProgress && (ctx.nodes===1 || (ctx.nodes & 511)===0)) {
+    ctx.onProgress({nodes:ctx.nodes,depth:ctx.depth||0});
+  }
+  if(ctx.nodes > ctx.maxNodes || ((ctx.nodes & 1023) === 0 && Date.now() >= ctx.deadline)) {
+    throw new Error('WGE_SEARCH_LIMIT');
+  }
+}
+function repetitionKey(p) {
+  // FIDE repetition identity excludes move counters; retain castling rights
+  // and en-passant only when a pawn could actually capture en-passant.
+  let ep=-1;
+  if(p.ep>=0) {
+    const sourceRow=p.ep>>4;
+    const pawnRow=sourceRow+(p.turn==='w'?1:-1);
+    for(const df of [-1,1]) {
+      const from=pawnRow*16+(p.ep&7)+df;
+      if(inside(from)&&p.board[from]===(p.turn==='w'?'P':'p')) { ep=p.ep; break; }
+    }
+  }
+  return p.board.join('')+' '+p.turn+' '+p.castle+' '+ep;
+}
+function gameStatus(fen, history=[]) {
+  const p=typeof fen==='string'?position(fen):clone(fen);
+  const moves=legal(p), checked=inCheck(p);
+  if(!moves.length) {
+    if(checked)return {status:'checkmate',terminal:true,winner:enemy(p.turn),reason:'checkmate',claimableDraws:[],repetitionCount:1,halfmoveClock:p.half};
+    return {status:'stalemate',terminal:true,winner:null,reason:'stalemate',claimableDraws:[],repetitionCount:1,halfmoveClock:p.half};
+  }
+  if(insufficientMaterial(p))return {status:'draw',terminal:true,winner:null,reason:'insufficient-material',claimableDraws:[],repetitionCount:1,halfmoveClock:p.half};
+  const key=repetitionKey(p);
+  let repetitions=1;
+  for(const previousFen of history) {
+    const previous=typeof previousFen==='string'?position(previousFen):clone(previousFen);
+    if(repetitionKey(previous)===key)repetitions++;
+  }
+  if(repetitions>=5)return {status:'draw',terminal:true,winner:null,reason:'fivefold-repetition',claimableDraws:[],repetitionCount:repetitions,halfmoveClock:p.half};
+  if(p.half>=150)return {status:'draw',terminal:true,winner:null,reason:'seventy-five-move-rule',claimableDraws:[],repetitionCount:repetitions,halfmoveClock:p.half};
+  const claimableDraws=[];
+  if(repetitions>=3)claimableDraws.push('threefold-repetition');
+  if(p.half>=100)claimableDraws.push('fifty-move-rule');
+  return {status:'ongoing',terminal:false,winner:null,reason:null,claimableDraws,repetitionCount:repetitions,halfmoveClock:p.half};
+}
+function withRepetitionGuard(p,ctx,run) {
+  const key=repetitionKey(p), count=ctx.pathCounts.get(key)||0;
+  // A second occurrence on the current search path is treated as a draw
+  // heuristic, preventing the engine from endlessly shuffling into a cycle.
+  if(count>=2) { ctx.repetitionHits++; return 0; }
+  ctx.pathCounts.set(key,count+1);
+  try { return run(); }
+  finally {
+    if(count)ctx.pathCounts.set(key,count);
+    else ctx.pathCounts.delete(key);
+  }
+}
+function quiescence(p,alpha,beta,ply=0,ctx,absolutePly=0) {
+  return withRepetitionGuard(p,ctx,()=>quiescenceNode(p,alpha,beta,ply,ctx,absolutePly));
+}
+function quiescenceNode(p,alpha,beta,ply=0,ctx,absolutePly=0) {
+  searchTick(ctx);
+  const checked=inCheck(p);
+  // Terminal positions take precedence over move-count draws.
+  const allLegal=legal(p);
+  if(!allLegal.length)return checked?-MATE+absolutePly:0;
+  if(insufficientMaterial(p)||p.half>=150)return 0;
+  const canClaimFifty=p.half>=100;
+  const stand=evaluate(p);
+  if(canClaimFifty)alpha=Math.max(alpha,0);
+  if(!checked){const baseline=canClaimFifty?Math.max(0,stand):stand;if(baseline>=beta)return beta;if(baseline>alpha)alpha=baseline;}
+  // Never stand pat while in check. At the hard q-search limit, resolve the
+  // check with one legal evasion before returning a static leaf score.
+  if(ply>=12) {
+    if(!checked)return alpha;
+    let best=canClaimFifty?0:-Infinity;
+    for(const m of allLegal) {
+      const child=make(p,m), replies=legal(child);
+      const score=!replies.length?(inCheck(child)?MATE-absolutePly-1:0):-evaluate(child);
+      best=Math.max(best,score);
+    }
+    return best;
+  }
+  // Keep the horizon search focused: captures and promotions only when
+  // not in check. Quiet checks and motif scans are handled by the main search
+  // and move ordering; extending every quiet threat here made review too slow.
+  let candidates=checked ? allLegal : allLegal.filter(m=>
+    p.board[m.to]!=='.' || m.flags==='ep' || !!m.promo
+  );
+  candidates=orderMoves(p,candidates,ctx,Math.min(ply,ctx.killers.length-1),null,true);
+  for(const m of candidates) {
+    const child=make(p,m);
+    const score=-quiescence(child,-beta,-alpha,ply+1,ctx,absolutePly+1);
+    if(score>=beta)return beta; if(score>alpha)alpha=score;
+  }
+  return alpha;
+}
+function moveId(m) { return m.from*128+m.to; }
+function pieceAttacksSquare(board,from,to,pc) {
+  const type=pc.toLowerCase(), delta=to-from, df=(to&7)-(from&7), dr=(to>>4)-(from>>4);
+  if(type==='p') return Math.abs(df)===1 && dr===(pc==='P'?-1:1);
+  if(type==='n') return KNIGHT.includes(delta);
+  if(type==='k') return KING.includes(delta);
+  let dirs=type==='b'?BISHOP:type==='r'?ROOK:[...BISHOP,...ROOK];
+  for(const d of dirs) {
+    for(let sq=from+d;inside(sq);sq+=d) {
+      if(sq===to) return true;
+      if(board[sq]!=='.') break;
+    }
+  }
+  return false;
+}
+function leastAttacker(board,target,side) {
+  let best=-1, bestValue=Infinity;
+  for(let from=0;from<128;from++) {
+    if(!inside(from)){from+=7;continue;}
+    const pc=board[from];
+    if(pc==='.' || colorOf(pc)!==side || !pieceAttacksSquare(board,from,target,pc)) continue;
+    const value=VALUES[pc.toLowerCase()];
+    if(value<bestValue){best=from;bestValue=value;}
+  }
+  return best;
+}
+// Static Exchange Evaluation: estimates the material balance of a capture
+// by replaying the least-valuable-attacker sequence on the target square.
+function see(p,m) {
+  const moving=p.board[m.from];
+  let victim=m.flags==='ep'?(p.turn==='w'?'p':'P'):p.board[m.to];
+  if(victim==='.' && !m.promo) return 0;
+  const board=p.board.slice();
+  const gains=[victim==='.'?0:VALUES[victim.toLowerCase()]];
+  if(m.promo) gains[0]+=VALUES[m.promo]-VALUES.p;
+  board[m.from]='.';
+  if(m.flags==='ep') board[m.to+(p.turn==='w'?16:-16)]='.';
+  board[m.to]=m.promo?(p.turn==='w'?m.promo.toUpperCase():m.promo):moving;
+  let occupant=board[m.to], side=enemy(p.turn), depth=0;
+  while(depth<30) {
+    const from=leastAttacker(board,m.to,side);
+    if(from<0) break;
+    depth++;
+    gains[depth]=VALUES[occupant.toLowerCase()]-gains[depth-1];
+    const attacker=board[from];
+    board[from]='.';
+    board[m.to]=attacker;
+    occupant=attacker;
+    side=enemy(side);
+  }
+  while(depth>0) {
+    gains[depth-1]=-Math.max(-gains[depth-1],gains[depth]);
+    depth--;
+  }
+  return gains[0];
+}
+// Evaluate whether a move leaves the moved piece available for a profitable
+// capture. Search then decides whether the resulting position compensates.
+function sacrificeExposure(p,m) {
+  const child=make(p,m);
+  const moved=child.board[m.to];
+  if(moved==='.' || moved.toLowerCase()==='p' || moved.toLowerCase()==='k') return null;
+  let best=null;
+  for(const reply of legal(child)) {
+    if(reply.to!==m.to) continue;
+    const gain=see(child,reply);
+    if(gain>0 && (!best || gain>best.gain))
+      best={gain,piece:moved.toLowerCase(),reply:uci(reply)};
+  }
+  return best;
+}
+function materialFor(p,side) {
+  let total=0;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=p.board[sq];
+    if(pc!=='.' && colorOf(pc)===side) total+=VALUES[pc.toLowerCase()];
+  }
+  return total;
+}
+function classifySacrifice(exposure,score,baseline,actualLoss=0) {
+  if(!exposure) return {label:'normal',sacrificeCp:0,compensationCp:null,materialLossCp:actualLoss};
+  const compensation=score-baseline+exposure.gain;
+  const preserved=score>=baseline-20;
+  let label='dubious-sacrifice';
+  // Brilliant is reserved for an actually accepted material sacrifice:
+  // the opponent's best reply must take at least a minor piece, and the
+  // follow-up search must retain essentially all of the pre-move evaluation.
+  if(exposure.gain>=300 && actualLoss>=300 && preserved) label='brilliant-candidate';
+  else if(actualLoss>=200 && score<baseline-150) label='blunder';
+  else if(score>=baseline-60) label='sound-sacrifice';
+  return {label,sacrificeCp:exposure.gain,materialLossCp:actualLoss,compensationCp:compensation,
+    exposedPiece:exposure.piece,opponentCapture:exposure.reply,
+    searchVsBaselineCp:score-baseline};
+}
+function rememberQuiet(ctx,m,ply,depth,side) {
+  if(!ctx || !m || ply>=ctx.killers.length) return;
+  const id=moveId(m), killers=ctx.killers[ply];
+  if(killers[0]!==id){killers[1]=killers[0];killers[0]=id;}
+  const index=(side==='w'?0:1)*16384+id;
+  ctx.history[index]=Math.min(200000,ctx.history[index]+depth*depth);
+}
+function cctNewThreatTargets(before,after,side) {
+  const foe=enemy(side), targets=[];
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=after.board[sq];
+    if(pc==='.'||colorOf(pc)!==foe)continue;
+    const type=pc.toLowerCase(), value=VALUES[type]||0;
+    if(type==='k'||value<300)continue;
+    // A threat is new only when this square was not already attacked.
+    // The full search verifies whether the target can actually be won.
+    if(!attacked(before,sq,side)&&attacked(after,sq,side))
+      targets.push({square:sq,value,attacker:leastAttacker(after.board,sq,side)});
+  }
+  return targets;
+}
+function cctExposurePenalty(before,after,side) {
+  const foe=enemy(side);
+  let penalty=0;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=after.board[sq];
+    if(pc==='.'||colorOf(pc)!==side)continue;
+    const type=pc.toLowerCase(), value=VALUES[type]||0;
+    if(type==='p'||type==='k'||value<300||!attacked(after,sq,foe))continue;
+    const wasAttacked=before.board[sq]===pc&&attacked(before,sq,foe);
+    const defended=attacked(after,sq,side);
+    const attacker=leastAttacker(after.board,sq,foe);
+    if(attacker<0)continue;
+    const attackerValue=VALUES[after.board[attacker].toLowerCase()];
+    // Penalize newly exposed pieces most. Existing pressure still matters,
+    // but gets a smaller penalty if the move did not worsen it.
+    let risk=0;
+    if(!defended)risk=value>=900?19000:value>=500?13500:8500;
+    else if(attackerValue<value)risk=value>=900?9000:value>=500?6500:3500;
+    if(wasAttacked)risk=Math.floor(risk*0.35);
+    penalty+=risk;
+  }
+  return Math.min(30000,penalty);
+}
+function defensiveCounterThreats(p,side=p.turn) {
+  const foe=enemy(side), threats=[];
+  for(let from=0;from<128;from++) {
+    if(!inside(from)){from+=7;continue;}
+    const pc=p.board[from];
+    if(pc==='.'||colorOf(pc)!==side)continue;
+    const type=pc.toLowerCase(), value=VALUES[type]||0;
+    if(value<300||!attacked(p,from,foe))continue;
+    const pressureSource=leastAttacker(p.board,from,foe);
+    for(let target=0;target<128;target++) {
+      if(!inside(target)){target+=7;continue;}
+      const victim=p.board[target];
+      if(victim==='.'||colorOf(victim)!==foe)continue;
+      const targetType=victim.toLowerCase(), targetValue=VALUES[targetType]||0;
+      if(targetValue<500||!pieceAttacksSquare(p.board,from,target,pc))continue;
+      threats.push({defender:sqName(from),piece:type,pressureSource:pressureSource>=0?sqName(pressureSource):null,
+        target:sqName(target),targetPiece:targetType,targetDefended:attacked(p,target,foe)});
+    }
+  }
+  return threats;
+}
+function activeDefenseCounterThreatBonus(before,after,side) {
+  const foe=enemy(side);
+  let bonus=0, pressured=0, counterattacked=0;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=before.board[sq];
+    if(pc==='.'||colorOf(pc)!==side)continue;
+    const value=VALUES[pc.toLowerCase()]||0;
+    if(value<300||!attacked(before,sq,foe))continue;
+    pressured++;
+    // Identify enemy pieces actually applying pressure to this unit.
+    for(let attacker=0;attacker<128;attacker++) {
+      if(!inside(attacker)){attacker+=7;continue;}
+      const enemyPiece=before.board[attacker];
+      if(enemyPiece==='.'||colorOf(enemyPiece)!==foe||
+         !pieceAttacksSquare(before.board,attacker,sq,enemyPiece))continue;
+      if(after.board[attacker]!==enemyPiece||!attacked(after,attacker,side))continue;
+      // A counterattack on the attacker is valuable only if it is newly
+      // created by this move. Search must still prove the tactic is sound.
+      if(!attacked(before,attacker,side)) {
+        const attackerValue=VALUES[enemyPiece.toLowerCase()]||0;
+        bonus+=attackerValue>=900?13500:attackerValue>=500?9500:5500;
+        counterattacked++;
+      }
+    }
+  }
+  // If the move both counterattacks the source of pressure and gives check,
+  // it is a forcing counterstroke. The normal search verifies all replies.
+  if(counterattacked&&inCheck(after,foe))bonus+=9000;
+  return {bonus:Math.min(36000,bonus),pressured,counterattacked};
+}
+function cctMoveOrderBonus(before,after,side) {
+  const threats=cctNewThreatTargets(before,after,side);
+  let bonus=0;
+  for(const threat of threats) {
+    // Queen/rook threats matter most; minor-piece threats remain useful
+    // ordering signals, never proof that material is won.
+    bonus+=threat.value>=900?10500:threat.value>=500?7000:3500;
+  }
+  // When a valuable friendly unit is under attack, prefer a forcing reply
+  // against the attacker over a purely passive move, provided the move does
+  // not simply hang another piece. Search remains the final judge.
+  bonus+=activeDefenseCounterThreatBonus(before,after,side).bonus;
+  // Reward moves that actually remove pressure from valuable friendly units.
+  let relieved=0;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=before.board[sq];
+    if(pc==='.'||colorOf(pc)!==side)continue;
+    const value=VALUES[pc.toLowerCase()]||0;
+    if(value<300||after.board[sq]!==pc)continue;
+    if(attacked(before,sq,enemy(side))&&!attacked(after,sq,enemy(side)))relieved+=1;
+  }
+  bonus+=Math.min(2,relieved)*4500;
+  return bonus-cctExposurePenalty(before,after,side);
+}
+function tacticalMotifReport(before,after,move) {
+  const side=before.turn, foe=enemy(side), moved=after.board[move.to];
+  const direct=[],discovered=[];
+  let kingFork=false;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=after.board[sq];
+    if(pc==='.'||colorOf(pc)!==foe)continue;
+    const type=pc.toLowerCase(), value=VALUES[type]||0;
+    if(type==='k') {
+      if(pieceAttacksSquare(after.board,move.to,sq,moved))kingFork=true;
+      continue;
+    }
+    if(value<300||!attacked(after,sq,side)||attacked(before,sq,side))continue;
+    const attacker=leastAttacker(after.board,sq,side);
+    if(attacker<0)continue;
+    const item={square:sqName(sq),piece:type,attacker:sqName(attacker)};
+    if(pieceAttacksSquare(after.board,move.to,sq,moved))direct.push(item);
+    else discovered.push(item);
+  }
+  const forks=[];
+  if(kingFork&&direct.length)forks.push({kind:'king-and-piece',targets:direct.map(x=>x.square)});
+  if(direct.length>=2)forks.push({kind:'double-valuable',targets:direct.map(x=>x.square)});
+  const pins=newlyCreatedPins(before,after,side);
+  const deflections=deflectionTargets(before,after,side).map(sqName);
+  const checks=inCheck(after,foe);
+  return {
+    fork:forks,
+    discoveredAttacks:discovered,
+    pins,
+    deflections,
+    overloadedDefenders:deflections,
+    givesCheck:checks
+  };
+}
+function tacticalMoveOrderBonus(p,m,child) {
+  const side=p.turn, foe=enemy(side);
+  const moved=m.promo?(side==='w'?m.promo.toUpperCase():m.promo):p.board[m.from];
+  let targets=0, discovered=0;
+  // Direct forks by the moved piece: count attacked high-value enemy units.
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const target=child.board[sq];
+    if(target==='.'||colorOf(target)!==foe)continue;
+    const type=target.toLowerCase();
+    if(type!=='k'&&VALUES[type]<300)continue;
+    if(pieceAttacksSquare(child.board,m.to,sq,moved))targets++;
+  }
+  // A move can uncover a rook/bishop/queen battery behind its origin square.
+  for(const d of [...BISHOP,...ROOK]) {
+    let sliderSq=m.from+d;
+    while(inside(sliderSq)&&child.board[sliderSq]==='.')sliderSq+=d;
+    if(!inside(sliderSq))continue;
+    const slider=child.board[sliderSq];
+    if(slider==='.'||colorOf(slider)!==side)continue;
+    const type=slider.toLowerCase();
+    const diagonal=BISHOP.includes(d);
+    if(!(type==='q'||(diagonal&&type==='b')||(!diagonal&&type==='r')))continue;
+    let targetSq=m.from-d;
+    while(inside(targetSq)&&child.board[targetSq]==='.')targetSq-=d;
+    if(!inside(targetSq))continue;
+    const target=child.board[targetSq];
+    if(target!=='.'&&colorOf(target)===foe&&
+       (target.toLowerCase()==='k'||VALUES[target.toLowerCase()]>=300)&&
+       pieceAttacksSquare(child.board,sliderSq,targetSq,slider))discovered++;
+  }
+  let highValueTargets=0,attacksKing=false;
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const target=child.board[sq];
+    if(target==='.'||colorOf(target)!==foe)continue;
+    if(target.toLowerCase()==='k') {
+      if(pieceAttacksSquare(child.board,m.to,sq,moved))attacksKing=true;
+    } else if(VALUES[target.toLowerCase()]>=300&&pieceAttacksSquare(child.board,m.to,sq,moved)) {
+      highValueTargets++;
+    }
+  }
+  // Fork bonuses require a genuine multi-target motif, not merely one attack.
+  let bonus=attacksKing&&highValueTargets?30000:highValueTargets>=2?26000:targets>=3?9000:0;
+  if(discovered)bonus+=Math.min(2,discovered)*18000;
+  // Reward a newly-created absolute/relative pin, but leave its value to search.
+  const pins=newlyCreatedPins(p,child,side);
+  if(pins)bonus+=Math.min(2,pins)*12000;
+  // Quiet Zwischenzug-style counter-threats against a queen or rook.
+  if(p.board[m.to]==='.'&&!m.promo&&createsForcingThreat(p,child,side))bonus+=16000;
+  // Deflection/overload candidates: the move attacks a sole defender of an
+  // already-attacked high-value enemy piece. Search verifies the reply. 
+  bonus+=deflectionThreatBonus(p,child,side);
+  // Reward a valuable piece escaping an actual attack, but never override
+  // captures or a principal-variation move merely for moving away.
+  const movingType=p.board[m.from].toLowerCase();
+  if(VALUES[movingType]>=300&&attacked(p,m.from,foe)&&
+     !attacked(child,m.to,foe))bonus+=9000;
+  return bonus;
+}
+function checkingPieces(p, color=p.turn) {
+  const king=kingSquare(p,color), by=enemy(color), found=[];
+  if(king<0)return found;
+  for(let from=0;from<128;from++) {
+    if(!inside(from)){from+=7;continue;}
+    const pc=p.board[from];
+    if(pc!=='.'&&colorOf(pc)===by&&pieceAttacksSquare(p.board,from,king,pc))
+      found.push({square:from,piece:pc});
+  }
+  return found;
+}
+function interpositionSquares(board,from,to,pc) {
+  const type=pc.toLowerCase();
+  if(type!=='b'&&type!=='r'&&type!=='q')return [];
+  const df=(to&7)-(from&7), dr=(to>>4)-(from>>4);
+  if(type==='b'&&Math.abs(df)!==Math.abs(dr))return [];
+  if(type==='r'&&df!==0&&dr!==0)return [];
+  if(df===0&&dr===0)return [];
+  const step=Math.sign(dr)*16+Math.sign(df), squares=[];
+  for(let sq=from+step;sq!==to;sq+=step) {
+    if(!inside(sq)||board[sq]!=='.')return [];
+    squares.push(sq);
+  }
+  return squares;
+}
+// In check, search every legal evasion, but visit the most forcing defenses
+// first: take the checker, interpose on a sliding line, then move the king.
+// The normal search still evaluates the full continuation, so a block that
+// merely hangs the blocking piece or leaves a new tactical threat is rejected.
+function checkEvasionOrderBonus(p,m,child,checkers) {
+  const moving=p.board[m.from], target=p.board[m.to];
+  let bonus=0;
+  if(checkers.some(x=>x.square===m.to) || (m.flags==='ep'&&checkers.some(x=>x.square===m.to+(p.turn==='w'?16:-16))))
+    bonus+=720000;
+  if(checkers.some(x=>interpositionSquares(p.board,x.square,kingSquare(p,p.turn),x.piece).includes(m.to)))
+    bonus+=620000;
+  if(moving.toLowerCase()==='k')bonus+=520000;
+  // A legal countercheck is an active defensive resource: it has already
+  // resolved the current check (all candidates are legal evasions) and now
+  // forces the opponent to answer. Search verifies whether it is sound.
+  // Keep taking the checker first, but rank a countercheck above routine
+  // interpositions and king retreats so it is examined early.
+  if(inCheck(child,child.turn))bonus+=680000;
+  // A block is not automatically good: flag an undefended, attacked blocker
+  // lower in ordering so alternatives get searched first.
+  if(target==='.'&&moving.toLowerCase()!=='k'&&attacked(child,m.to,enemy(p.turn))&&!attacked(child,m.to,p.turn))
+    bonus-=Math.min(180000,Math.round(VALUES[moving.toLowerCase()]*180));
+  return bonus;
+}
+function createsForcingThreat(before,after,side) {
+  const foe=enemy(side);
+  for(let target=0;target<128;target++) {
+    if(!inside(target)){target+=7;continue;}
+    const pc=after.board[target];
+    if(pc==='.'||colorOf(pc)!==foe)continue;
+    const type=pc.toLowerCase(), value=VALUES[type];
+    if(value<300||attacked(before,target,side)||!attacked(after,target,side))continue;
+    if(type==='q'||type==='r')return true;
+    const attacker=leastAttacker(after.board,target,side);
+    if(attacker>=0&&VALUES[after.board[attacker].toLowerCase()]<value)return true;
+  }
+  return false;
+}
+function pinSignatures(p,side) {
+  const foe=enemy(side), pins=new Set();
+  for(let from=0;from<128;from++) {
+    if(!inside(from)){from+=7;continue;}
+    const slider=p.board[from];
+    if(slider==='.'||colorOf(slider)!==side)continue;
+    const type=slider.toLowerCase();
+    const dirs=type==='b'?BISHOP:type==='r'?ROOK:type==='q'?[...BISHOP,...ROOK]:[];
+    for(const d of dirs) {
+      let sq=from+d;
+      while(inside(sq)&&p.board[sq]==='.')sq+=d;
+      if(!inside(sq)||colorOf(p.board[sq])!==foe)continue;
+      if(p.board[sq].toLowerCase()==='k')continue;
+      const pinnedSq=sq;
+      sq+=d;
+      while(inside(sq)&&p.board[sq]==='.')sq+=d;
+      if(!inside(sq)||colorOf(p.board[sq])!==foe)continue;
+      const rear=p.board[sq].toLowerCase();
+      if(rear==='k'||rear==='q'||rear==='r')pins.add(from+':'+pinnedSq+':'+sq);
+    }
+  }
+  return pins;
+}
+function newlyCreatedPins(before,after,side) {
+  const prior=pinSignatures(before,side), current=pinSignatures(after,side);
+  let count=0;
+  for(const pin of current)if(!prior.has(pin))count++;
+  return count;
+}
+// Count high-value enemy pieces that are attacked by us and rely on one
+// specific enemy defender. Attacking that defender creates a deflection
+// candidate: moving it can expose the queen/rook/minor it was protecting.
+function deflectionTargets(before,after,side) {
+  const foe=enemy(side), enemySquares=[], ownSquares=[];
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    const pc=after.board[sq];
+    if(pc==='.')continue;
+    if(colorOf(pc)===foe)enemySquares.push(sq);
+    else ownSquares.push(sq);
+  }
+  // Build attack/support maps once. Re-scanning all 128 squares for every
+  // defender-target pair made the first draft needlessly expensive in search.
+  const supportCount=new Uint8Array(128), attackedByUs=new Uint8Array(128);
+  for(const from of ownSquares) for(const target of enemySquares)
+    if(pieceAttacksSquare(after.board,from,target,after.board[from]))attackedByUs[target]=1;
+  for(const from of enemySquares) for(const target of enemySquares)
+    if(from!==target&&pieceAttacksSquare(after.board,from,target,after.board[from]))
+      supportCount[target]++;
+  const exposed=new Set();
+  for(const defender of enemySquares) {
+    if(attacked(before,defender,side)||!attackedByUs[defender])continue;
+    const defenderPiece=after.board[defender];
+    for(const target of enemySquares) {
+      const victim=after.board[target];
+      if(target===defender||VALUES[victim.toLowerCase()]<300||supportCount[target]!==1||
+         !attackedByUs[target]||
+         !pieceAttacksSquare(after.board,defender,target,defenderPiece))continue;
+      exposed.add(target);
+    }
+  }
+  return [...exposed];
+}
+function deflectionThreatBonus(before,after,side) {
+  const count=deflectionTargets(before,after,side).length;
+  return count>=2?24000:count===1?12000:0;
+}
+// Material Advantage Strategy (MAS) is a move-ordering preference, not
+// an evaluation bonus. Full search remains responsible for proving tactics.
+function exchangeStrategy(p,m,knownSee=null) {
+  const gain=knownSee===null?see(p,m):knownSee;
+  const balance=materialFor(p,p.turn)-materialFor(p,enemy(p.turn));
+  const ahead=Math.max(0,Math.min(1,(balance-180)/420));
+  const behind=Math.max(0,Math.min(1,(-balance-180)/420));
+  let orderBonus=0, mode='neutral';
+  if(ahead>0) {
+    mode='simplify';
+    // When ahead, favor sound exchanges and slightly demote speculative
+    // losing exchanges. Never demote a capture that wins clear material.
+    if(gain>=-15)orderBonus=Math.round(9000*ahead);
+    else orderBonus=-Math.round(Math.min(7000,Math.max(0,-gain)*9)*ahead);
+  } else if(behind>0) {
+    mode='complicate';
+    // When behind, keep pieces on the board if the capture merely trades
+    // equal material. Winning captures remain strongly preferred.
+    const neutrality=Math.max(0,1-Math.max(0,gain)/140);
+    orderBonus=-Math.round(7500*behind*neutrality);
+    if(gain>=120)orderBonus+=Math.round(Math.min(9000,(gain-100)*18)*behind);
+  }
+  return {materialBalance:balance,see:gain,mode,orderBonus};
+}
+
+function pieceActivity(p,sq) {
+  const pc=p.board[sq];
+  if(pc==='.'||pc.toLowerCase()==='p'||pc.toLowerCase()==='k')return 0;
+  const type=pc.toLowerCase(), side=colorOf(pc), file=sq&7;
+  const center=7-(Math.abs(3.5-file)+Math.abs(3.5-(sq>>4)));
+  let mobility=0;
+  const dirs=type==='n'?KNIGHT:type==='b'?BISHOP:type==='r'?ROOK:[...BISHOP,...ROOK];
+  for(const d of dirs) {
+    let target=sq+d;
+    while(inside(target)) {
+      const occupant=p.board[target];
+      if(occupant==='.'||colorOf(occupant)!==side)mobility++;
+      if(occupant!=='.'||type==='n')break;
+      target+=d;
+    }
+  }
+  let role=0;
+  if(type==='r') {
+    let ownPawn=false,enemyPawn=false;
+    for(let r=0;r<8;r++) {
+      const occupant=p.board[r*16+file];
+      if(occupant===(side==='w'?'P':'p'))ownPawn=true;
+      if(occupant===(side==='w'?'p':'P'))enemyPawn=true;
+    }
+    if(!ownPawn)role+=enemyPawn?2:4;
+  }
+  if((type==='n'||type==='b')&&attacked(p,sq,enemy(side))&&!attacked(p,sq,side))role-=2;
+  return Math.max(0,Math.min(16,Math.round(center*0.7+Math.min(10,mobility)*0.45+role)));
+}
+function pawnStructureScore(p,side) {
+  const files=Array(8).fill(0);
+  for(let sq=0;sq<128;sq++) {
+    if(!inside(sq)){sq+=7;continue;}
+    if(p.board[sq]===(side==='w'?'P':'p'))files[sq&7]++;
+  }
+  let score=0;
+  for(let file=0;file<8;file++) {
+    if(files[file]>1)score-=14*(files[file]-1);
+    if(files[file]&&!((file>0&&files[file-1])||(file<7&&files[file+1])))score-=10;
+  }
+  return score;
+}
+function positionalExchangeIntel(p,m,knownSee=null) {
+  const gain=knownSee===null?see(p,m):knownSee;
+  const victim=m.flags==='ep'?(p.turn==='w'?'p':'P'):p.board[m.to];
+  const child=make(p,m), side=p.turn;
+  const victimActivity=victim==='.'?0:pieceActivity(p,m.to);
+  const attackerActivity=pieceActivity(p,m.from);
+  const structureBefore=pawnStructureScore(p,side);
+  const structureAfter=pawnStructureScore(child,side);
+  const pawnStructureDelta=structureAfter-structureBefore;
+  const activityDelta=victimActivity*18-(gain<=0?attackerActivity*14:0);
+  const structureBonus=Math.max(-900,Math.min(900,pawnStructureDelta*32));
+  const positionalDelta=Math.max(-1800,Math.min(1800,activityDelta*12+structureBonus));
+  const phaseBefore=gamePhase(p).phase, phaseAfter=gamePhase(child).phase;
+  return {victimActivity,attackerActivity,pawnStructureDelta,phaseBefore,phaseAfter,
+    phaseChange:phaseBefore-phaseAfter,positionalDelta};
+}
+function moveOrder(p,m,ctx=null,ply=0,ttMove=null) {
+  const id=moveId(m);
+  if(ttMove && id===moveId(ttMove)) return 2000000000;
+  const victim=m.flags==='ep'?(p.turn==='w'?'p':'P'):p.board[m.to], attacker=p.board[m.from];
+  const child=make(p,m), tactical=ctx&&ctx.fastMode?0:tacticalMoveOrderBonus(p,m,child);
+  if(victim!=='.' || m.promo) {
+    const exchange=see(p,m);
+    const mas=exchangeStrategy(p,m,exchange);
+    const positional=positionalExchangeIntel(p,m,exchange);
+    return 1000000+exchange*100+(victim!=='.'?VALUES[victim.toLowerCase()]:0)*2-VALUES[attacker.toLowerCase()]+mas.orderBonus+positional.positionalDelta+tactical;
+  }
+  const checkBonus=inCheck(child,child.turn)?25000:0;
+  const cctBonus=ctx&&ctx.fastMode?0:cctMoveOrderBonus(p,child,p.turn);
+  if(ctx && ctx.killers[ply]) {
+    if(ctx.killers[ply][0]===id) return 900000+tactical+cctBonus;
+    if(ctx.killers[ply][1]===id) return 800000+tactical+cctBonus;
+    const history=ctx.history[(p.turn==='w'?0:1)*16384+id];
+    return history+checkBonus+tactical+cctBonus;
+  }
+  return (m.flags.startsWith('castle')?20:0)+checkBonus+tactical+cctBonus;
+}
+function orderMoves(p,moves,ctx,ply,ttMove=null,quiescenceMode=false) {
+  const checked=inCheck(p);
+  const checkers=checked?checkingPieces(p):[];
+  return moves.map((move,index)=>{
+    const child=make(p,move);
+    const capture=p.board[move.to]!=='.'||move.flags==='ep'||move.promo;
+    const evasionBonus=checked?checkEvasionOrderBonus(p,move,child,checkers):0;
+    const score=moveOrder(p,move,ctx,ply,ttMove)+evasionBonus+
+      (quiescenceMode?(inCheck(child,child.turn)?25000:0)+(capture?0:100):0);
+    return {move,index,score};
+  }).sort((a,b)=>b.score-a.score||a.index-b.index).map(item=>item.move);
+}
+function search(p,depth,alpha,beta,tt,ctx,ply=0,pvNode=true,allowNull=true,extensionBudget=1) {
+  return withRepetitionGuard(p,ctx,()=>searchNode(p,depth,alpha,beta,tt,ctx,ply,pvNode,allowNull,extensionBudget));
+}
+function searchNode(p,depth,alpha,beta,tt,ctx,ply=0,pvNode=true,allowNull=true,extensionBudget=1) {
+  const repetitionSnapshot=ctx.repetitionHits;
+  searchTick(ctx);
+  if(insufficientMaterial(p))return 0;
+  // Checkmate/stalemate must be recognized before the automatic 75-move draw.
+  if(p.half>=150) {
+    const terminalMoves=legal(p);
+    if(!terminalMoves.length)return inCheck(p)?-MATE+ply:0;
+    return 0;
+  }
+  if(depth<=0)return quiescenceNode(p,alpha,beta,0,ctx,ply);
+  // Mate-distance pruning: do not search scores that imply a longer mate
+  // than the shortest mate already allowed by the current ply/window.
+  alpha=Math.max(alpha,-MATE+ply);
+  beta=Math.min(beta,MATE-ply-1);
+  if(alpha>=beta)return alpha;
+  const key=hash(p), cached=tt.get(key), alphaOriginal=alpha, betaOriginal=beta;
+  if(cached && cached.depth>=depth && ply>0) {
+    ctx.ttHits++;
+    if(cached.flag==='exact')return cached.score;
+    if(cached.flag==='lower'&&cached.score>=beta)return cached.score;
+    if(cached.flag==='upper'&&cached.score<=alpha)return cached.score;
+  }
+
+  const checked=inCheck(p);
+  // One bounded extra ply when a pressured friendly piece is itself creating
+  // a concrete attack on an enemy queen/rook. Search tests the counter-threat.
+  const defenseExtension=!checked && depth<=3 && extensionBudget>0 && defensiveCounterThreats(p,p.turn).length>0 ? 1 : 0;
+  if(checked && depth<=6) depth++;
+  else if(defenseExtension) { depth++; ctx.defenseExtensions=(ctx.defenseExtensions||0)+1; }
+  const nextExtensionBudget=extensionBudget-defenseExtension;
+  // Null-move pruning: only at non-PV nodes, outside check, with real
+  // non-pawn material. Never allow consecutive null moves.
+  if(allowNull && !pvNode && !checked && !zugzwangSensitive(p) && depth>=3 &&
+     beta<MATE-100 && beta>-MATE+100 && p.half<90 && hasNullMoveMaterial(p)) {
+    const reduction=2+Math.floor(depth/5);
+    const nullPosition=makeNull(p);
+    // A null move is a pruning experiment, not a real game move. Keep its
+    // repetition history isolated from the legal principal search path.
+    const savedPath=ctx.pathCounts;
+    ctx.pathCounts=new Map([[repetitionKey(nullPosition),1]]);
+    let nullScore;
+    try { nullScore=-search(nullPosition,depth-1-reduction,-beta,-beta+1,tt,ctx,ply+1,false,false,0); }
+    finally { ctx.pathCounts=savedPath; }
+    if(nullScore>=beta) {
+      storeTT(tt,key,{depth,score:nullScore,flag:'lower',move:cached&&cached.move});
+      ctx.nullCutoffs++;
+      return nullScore;
+    }
+  }
+
+  let legalMoves=legal(p);
+  if(!legalMoves.length)return checked?-MATE+ply:0;
+  const ttMove=cached&&cached.move;
+  legalMoves=orderMoves(p,legalMoves,ctx,ply,ttMove);
+  // At 100 half-moves a player may claim a draw, but may continue
+  // searching for a win. Treat the claim as an available zero-score option.
+  const canClaimFifty=p.half>=100;
+  let best=canClaimFifty?0:-Infinity,bestMove=null,moveIndex=0;
+  if(canClaimFifty)alpha=Math.max(alpha,0);
+  if(alpha>=beta)return alpha;
+  for(const m of legalMoves) {
+    const quiet=p.board[m.to]==='.' && m.flags!=='ep' && !m.promo;
+    const child=make(p,m);
+    let score;
+    if(moveIndex===0) {
+      score=-search(child,depth-1,-beta,-alpha,tt,ctx,ply+1,true,true,nextExtensionBudget);
+    } else {
+      const reducible=depth>=3 && moveIndex>=3 && quiet && !checked &&
+        !inCheck(child) && !m.flags.startsWith('castle');
+      if(reducible) {
+        const reduction=depth>=6 && moveIndex>=8 ? 2 : 1;
+        score=-search(child,depth-1-reduction,-alpha-1,-alpha,tt,ctx,ply+1,false,true,nextExtensionBudget);
+        if(score>alpha) {
+          score=-search(child,depth-1,-alpha-1,-alpha,tt,ctx,ply+1,false,true,nextExtensionBudget);
+          if(score>alpha && score<beta)
+            score=-search(child,depth-1,-beta,-alpha,tt,ctx,ply+1,true,true,nextExtensionBudget);
+        }
+      } else {
+        score=-search(child,depth-1,-alpha-1,-alpha,tt,ctx,ply+1,false,true,nextExtensionBudget);
+        if(score>alpha && score<beta)
+          score=-search(child,depth-1,-beta,-alpha,tt,ctx,ply+1,true,true,nextExtensionBudget);
+      }
+    }
+    moveIndex++;
+    if(score>best){best=score;bestMove=m;}
+    if(score>alpha)alpha=score;
+    if(alpha>=beta) {
+      if(quiet)rememberQuiet(ctx,m,ply,depth,p.turn);
+      break;
+    }
+  }
+  // Repetition scores depend on the current path, so never cache a node
+  // whose subtree encountered a path repetition.
+  if(ctx.repetitionHits===repetitionSnapshot)
+    storeTT(tt,key,{depth,score:best,flag:best<=alphaOriginal?'upper':best>=betaOriginal?'lower':'exact',move:bestMove});
+  return best;
+}
+function rootSearch(p,depth,alpha,beta,tt,ctx,allowedMoves) {
+  const legalRoot=legal(p);
+  if(!legalRoot.length)return {move:null,score:inCheck(p)?-MATE:0};
+  if(insufficientMaterial(p)||p.half>=150)return {move:null,score:0};
+  const key=hash(p), cached=tt.get(key);
+  const moves=(allowedMoves||legalRoot).slice();
+  const orderedMoves=orderMoves(p,moves,ctx,0,cached&&cached.move);
+  const alphaOriginal=alpha, betaOriginal=beta;
+  // The root may claim the 50-move draw, but a searched win is preferable.
+  const canClaimFifty=p.half>=100;
+  let best=canClaimFifty?0:-Infinity,bestMove=null,index=0;
+  if(canClaimFifty)alpha=Math.max(alpha,0);
+  if(alpha>=beta)return {move:null,score:alpha};
+  for(const m of orderedMoves) {
+    searchTick(ctx);
+    const child=make(p,m);
+    let score;
+    if(index===0) score=-search(child,depth-1,-beta,-alpha,tt,ctx,1,true);
+    else {
+      score=-search(child,depth-1,-alpha-1,-alpha,tt,ctx,1,false);
+      if(score>alpha && score<beta) score=-search(child,depth-1,-beta,-alpha,tt,ctx,1,true);
+    }
+    index++;
+    if(score>best){best=score;bestMove=m;}
+    if(score>alpha)alpha=score;
+    if(alpha>=beta)break;
+  }
+  storeTT(tt,key,{depth,score:best,flag:best<=alphaOriginal?'upper':best>=betaOriginal?'lower':'exact',move:bestMove});
+  return {move:bestMove,score:best};
+}
+// WGE's prioritized repertoire. Priority 1 is the Queen's Gambit family,
+// priority 2 the King's Gambit, and priority 3 the Italian Game.
+// These are curated master-theory branches, not a raw dump of every game.
+const OPENING_LINES = [
+  // PRIORITY 1: Queen's Gambit and closely related 1.d4/c4 main lines.
+  {priority:1,name:"Queen's Gambit",moves:['d2d4','d7d5','c2c4','e7e6','b1c3','g8f6','c1g5','f8e7','e2e3','e8g8','g1f3','h7h6','g5h4','b7b6','f1d3','c8b7','e1g1','b8d7']},
+  {priority:1,name:"Queen's Gambit",moves:['d2d4','d7d5','c2c4','c7c6','g1f3','g8f6','b1c3','e7e6','c1g5','f8e7','e2e3','e8g8']},
+  {priority:1,name:"Queen's Gambit Accepted",moves:['d2d4','d7d5','c2c4','d5c4','e2e3','g8f6','f1c4','e7e6','g1f3','c7c5','e1g1']},
+  {priority:1,name:"Queen's Gambit Accepted",moves:['d2d4','d7d5','c2c4','d5c4','g1f3','g8f6','e2e3','e7e6','f1c4','c7c5']},
+  {priority:1,name:"Nimzo-Indian",moves:['d2d4','g8f6','c2c4','e7e6','b1c3','f8b4','e2e3','e8g8','f1d3','d7d5','g1f3','c7c5','e1g1']},
+  {priority:1,name:"Queen's Indian / Catalan setup",moves:['d2d4','g8f6','c2c4','e7e6','g1f3','b7b6','g2g3','c8b7','f1g2','f8e7','e1g1','e8g8']},
+  {priority:1,name:"King's Indian",moves:['d2d4','g8f6','c2c4','g7g6','b1c3','f8g7','e2e4','d7d6','g1f3','e8g8','f1e2','e7e5']},
+  {priority:1,name:"Grünfeld Defense",moves:['d2d4','g8f6','c2c4','g7g6','b1c3','d7d5','c4d5','f6d5','e2e4','d5c3','b2c3','f8g7']},
+  {priority:1,name:"Dutch Defense",moves:['d2d4','f7f5','c2c4','g8f6','b1c3','e7e6','g1f3','f8b4','c1g5','e8g8','e2e3']},
+  {priority:1,name:"Queen's Gambit via ...e6",moves:['d2d4','e7e6','c2c4','d7d5','b1c3','g8f6','g1f3','f8e7','c1g5','e8g8']},
+  {priority:1,name:"Slav Defense",moves:['d2d4','d7d5','c2c4','c7c6','b1c3','g8f6','g1f3','e7e6','c1g5','f8e7']},
+  {priority:1,name:"Semi-Slav",moves:['d2d4','d7d5','c2c4','c7c6','b1c3','g8f6','g1f3','e7e6','e2e3','b8d7','f1d3','d5c4']},
+
+  // PRIORITY 2: King's Gambit, accepted and declined branches.
+  {priority:2,name:"King's Gambit Accepted",moves:['e2e4','e7e5','f2f4','e5f4','g1f3','g7g5','h2h4','g5g4','f3e5','g8f6','f1c4','d7d5','e4d5','f8d6']},
+  {priority:2,name:"King's Gambit Accepted",moves:['e2e4','e7e5','f2f4','e5f4','g1f3','g8f6','f1c4','d7d5','e4d5','f8d6','e1g1','e8g8']},
+  {priority:2,name:"King's Gambit Accepted",moves:['e2e4','e7e5','f2f4','e5f4','g1f3','d7d6','d2d4','g7g5','h2h4','g5g4','f3g5']},
+  {priority:2,name:"King's Gambit Declined",moves:['e2e4','e7e5','f2f4','f8c5','g1f3','d7d6','f1c4','g8f6','d2d3','b8c6','b1c3','e8g8']},
+  {priority:2,name:"Falkbeer Countergambit",moves:['e2e4','e7e5','f2f4','d7d5','e4d5','e5e4','d2d3','g8f6','d3e4','f6e4','g1f3']},
+  {priority:2,name:"King's Gambit Declined",moves:['e2e4','e7e5','f2f4','d8h4','g2g3','h4e7','b1c3','c7c6','g1f3','d7d6']},
+
+  // PRIORITY 3: Italian Game repertoire: Pianissimo, classical centre, Evans and Two Knights.
+  {priority:3,name:"Giuoco Pianissimo",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','f8c5','c2c3','g8f6','d2d3','d7d6','e1g1','e8g8','f1e1','a7a6','c4b3','c5a7','h2h3','h7h6','b1d2','f8e8','d2f1','c8e6']},
+  {priority:3,name:"Giuoco Piano Classical",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','f8c5','c2c3','g8f6','d2d4','e5d4','c3d4','c5b4','c1d2','b4d2','b1d2','d7d5','e4d5','f6d5','e1g1','e8g8']},
+  {priority:3,name:"Evans Gambit",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','f8c5','b2b4','c5b4','c2c3','b4a5','d2d4','e5d4','e1g1','d4c3','d1b3','d8f6','e4e5','f6g6','b1c3']},
+  {priority:3,name:"Two Knights Defense",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','f3g5','d7d5','e4d5','c6a5','c4b5','c7c6','d5c6','b7c6','b5e2','h7h6','g5f3','e5e4','f3e5']},
+  {priority:3,name:"Two Knights Defense · 4.d4",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','d2d4','e5d4','e4e5','d7d5','c4b5','f6e4','f3d4','c8d7','b5c6','b7c6','e1g1']},
+  {priority:3,name:"Hungarian Defense",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','f8e7','d2d4','e5d4','f3d4','g8f6','b1c3','e8g8','c4e2','d7d6']},
+  // PRIORITY 3: Fried Liver Attack (Italian Game / Two Knights Defense).
+  {priority:3,name:"Fried Liver Attack",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','f3g5','d7d5','e4d5','f6d5','g5f7','e8f7','d1f3','f7e6','b1c3','c6b4','c4b3','c7c6','a2a3','b4a6','d2d4']},
+  {priority:3,name:"Fried Liver Attack",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','f3g5','d7d5','e4d5','f6d5','g5f7','e8f7','d1f3','f7e6','b1c3','c6b4','c4b3','c7c6','d2d4','e5d4']},
+
+  {priority:1,name:"Queen's Gambit Exchange",moves:['d2d4','d7d5','c2c4','e7e6','b1c3','g8f6','c4d5','e6d5','c1g5','f8e7','e2e3','e8g8','f1d3','c7c6','d1c2','b8d7']},
+  {priority:1,name:"Tarrasch Defense",moves:['d2d4','d7d5','c2c4','e7e6','b1c3','c7c5','c4d5','e6d5','g1f3','b8c6','c1g5','c8e6','e2e3','g8f6','f1d3','f8e7','e1g1','e8g8']},
+  {priority:1,name:"Slav Exchange",moves:['d2d4','d7d5','c2c4','c7c6','c4d5','c6d5','b1c3','g8f6','g1f3','b8c6','c1f4','c8f5','e2e3','e7e6','f1d3']},
+  {priority:1,name:"Semi-Slav Meran",moves:['d2d4','d7d5','c2c4','c7c6','b1c3','g8f6','g1f3','e7e6','e2e3','b8d7','f1d3','d5c4','d3c4','b7b5','c4d3','a7a6']},
+  {priority:1,name:"Nimzo-Indian Classical",moves:['d2d4','g8f6','c2c4','e7e6','b1c3','f8b4','e2e3','e8g8','f1d3','d7d5','g1f3','c7c5','e1g1','b8c6']},
+  {priority:1,name:"Catalan Opening",moves:['d2d4','g8f6','c2c4','e7e6','g2g3','d7d5','f1g2','f8e7','g1f3','e8g8','e1g1','d5c4','d1c2','a7a6','c2c4','b7b5']},
+  {priority:1,name:"Queen's Indian Defense",moves:['d2d4','g8f6','c2c4','e7e6','g1f3','b7b6','g2g3','c8b7','f1g2','f8e7','e1g1','e8g8','b1c3','f6e4']},
+  {priority:1,name:"King's Indian Main Line",moves:['d2d4','g8f6','c2c4','g7g6','b1c3','f8g7','e2e4','d7d6','g1f3','e8g8','f1e2','e7e5','e1g1','b8c6','d4d5','c6e7']},
+  {priority:1,name:"Grünfeld Exchange",moves:['d2d4','g8f6','c2c4','g7g6','b1c3','d7d5','c4d5','f6d5','e2e4','d5c3','b2c3','f8g7','g1f3','c7c5','f1c4','e8g8']},
+  {priority:2,name:"Muzio Gambit",moves:['e2e4','e7e5','f2f4','e5f4','g1f3','g7g5','f1c4','g5g4','e1g1','g4f3','d1f3','d8f6','d2d3','f8h6','b1c3','g8e7']},
+  {priority:2,name:"King's Gambit Accepted",moves:['e2e4','e7e5','f2f4','e5f4','g1f3','d7d6','d2d4','g7g5','h2h4','g5g4','f3g5','h7h6']},
+  {priority:2,name:"King's Gambit Declined",moves:['e2e4','e7e5','f2f4','f8c5','g1f3','d7d6','c2c3','g8f6','d2d4','e5d4','c3d4','c5b4','b1c3']},
+  {priority:2,name:"Falkbeer Countergambit",moves:['e2e4','e7e5','f2f4','d7d5','e4d5','e5e4','d2d3','g8f6','d3e4','f6e4','g1f3','f8c5','d1e2','e8g8']},
+  {priority:3,name:"Fried Liver Attack",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','f3g5','d7d5','e4d5','f6d5','g5f7','e8f7','d1f3','f7e6','b1c3','c6b4','c4b3','c7c6','a2a3','b4a6','d2d4','e5d4','e1g1']},
+  {priority:3,name:"Fried Liver Attack",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','f3g5','d7d5','e4d5','f6d5','g5f7','e8f7','d1f3','f7e6','b1c3','c6b4','c4b3','c7c6','d2d4','e5d4','c3e4']},
+
+  // Aggressive side repertoire: Halloween Gambit and the Tennison / ICBM trap.
+  {priority:3,name:"Halloween Gambit",moves:['e2e4','e7e5','g1f3','b8c6','b1c3','g8f6','f3e5','c6e5','d2d4','e5g6','e4e5','f6g8','f1c4']},
+  {priority:3,name:"Tennison Gambit · ICBM",moves:['g1f3','d7d5','e2e4','d5e4','f3g5','g8f6','d2d3','e4d3','f1d3','h7h6','g5f7','e8f7','d3g6','f7g6','d1d8']},
+  {priority:3,name:"Vienna Gambit",moves:['e2e4','e7e5','b1c3','g8f6','f2f4','d7d5','f4e5','f6e4','g1f3']},
+  {priority:3,name:"Danish Gambit",moves:['e2e4','e7e5','d2d4','e5d4','c2c3','d4c3','f1c4','c3b2','c1b2']},
+  {priority:3,name:"Traxler Counterattack",moves:['e2e4','e7e5','g1f3','b8c6','f1c4','g8f6','f3g5','f8c5','g5f7','c5f2','e1f2','f6e4','f2g1','d8h4']}
+
+
+];
+function moveFromTrustedUci(p,id) {
+  const from=parseSq(id.slice(0,2)),to=parseSq(id.slice(2,4)),promo=id[4]||null;
+  if(!inside(from)||!inside(to)||!p.board[from]||p.board[from]==='.'||colorOf(p.board[from])!==p.turn)
+    throw new Error('Invalid trusted opening move: '+id+' from '+toFEN(p));
+  const pc=p.board[from],target=p.board[to];
+  let flags='';
+  if(pc.toLowerCase()==='p'&&to===p.ep&&target==='.')flags='ep';
+  else if(pc.toLowerCase()==='p'&&Math.abs(to-from)===32)flags='double';
+  else if(pc.toLowerCase()==='k'&&Math.abs(to-from)===2)flags=to>from?'castleK':'castleQ';
+  return {from,to,promo,flags};
+}
+function bookKey(p) {
+  // Include castling rights and en-passant state: board+turn alone can
+  // accidentally merge positions with different legal moves.
+  return toFEN(p).split(' ').slice(0,4).join(' ');
+}
+// Import 2,357 named black repertoire lines from the CC0 Lichess opening dataset.
+OPENING_LINES.push(...BLACK_OPENING_LINES.map(line=>({priority:line.family==='Sicilian'?0:2,name:line.name,moves:line.moves,trusted:true})));
+const OPENING_BOOK = new Map();
+for(const line of OPENING_LINES) {
+  let p=position(START_FEN);
+  for(const move of line.moves) {
+    const key=bookKey(p);
+    const choices=OPENING_BOOK.get(key)||[];
+    if(!choices.some(x=>x.move===move)) choices.push({move,priority:line.priority,name:line.name});
+    OPENING_BOOK.set(key,choices);
+    const m=line.trusted?moveFromTrustedUci(p,move):legal(p).find(candidate=>uci(candidate)===move);
+    if(!m) throw new Error('Invalid WGE opening-book move ('+line.name+'): '+move+' from '+toFEN(p));
+    p=make(p,m);
+  }
+}
+function bookMoves(p) {
+  return OPENING_BOOK.get(bookKey(p)) || [];
+}
+
+function positionAfterOpening(moves) {
+  let p=position(START_FEN);
+  for(const id of moves) {
+    const m=legal(p).find(candidate=>uci(candidate)===id);
+    if(!m) throw new Error('Invalid random opening prefix: '+id);
+    p=make(p,m);
+  }
+  return p;
+}
+// Weights are percentages of the complete White repertoire. The branches
+// are sampled at the decision point where the lines first diverge.
+const RANDOM_OPENING_NODES = [
+  // White repertoire.
+  {key:bookKey(position(START_FEN)),label:"White opening lottery",weights:[['d2d4',30],['e2e4',65],['g1f3',5]]},
+  {key:bookKey(positionAfterOpening(['e2e4','e7e5'])),label:"King's Gambit / Italian / surprise",weights:[['f2f4',25],['g1f3',30],['b1c3',5],['d2d4',5]]},
+  {key:bookKey(positionAfterOpening(['e2e4','e7e5','g1f3','b8c6'])),label:"Italian / Halloween",weights:[['f1c4',25],['b1c3',5]]},
+  {key:bookKey(positionAfterOpening(['g1f3','d7d5'])),label:"Tennison / ICBM",weights:[['e2e4',5]]},
+  {key:bookKey(positionAfterOpening(['d2d4','d7d5'])),label:"Queen's Gambit",weights:[['c2c4',30]]},
+
+  // Black: Sicilian is deliberately the main choice against 1.e4.
+  {key:bookKey(positionAfterOpening(['e2e4'])),label:"Black repertoire vs 1.e4",weights:[['c7c5',55],['e7e5',15],['e7e6',10],['c7c6',8],['d7d5',7],['d7d6',3],['g8f6',2]]},
+  {key:bookKey(positionAfterOpening(['d2d4'])),label:"Black repertoire vs 1.d4",weights:[['g8f6',55],['d7d5',25],['f7f5',8],['e7e6',7],['g7g6',5]]},
+  {key:bookKey(positionAfterOpening(['c2c4'])),label:"Black repertoire vs 1.c4",weights:[['g8f6',40],['e7e5',30],['c7c5',15],['e7e6',10],['g7g6',5]]},
+  {key:bookKey(positionAfterOpening(['g1f3'])),label:"Black repertoire vs 1.Nf3",weights:[['g8f6',45],['d7d5',30],['c7c5',10],['g7g6',10],['f7f5',5]]},
+
+  // Sicilian branches: Najdorf, Dragon, Classical, Scheveningen and Boleslavsky.
+  {key:bookKey(positionAfterOpening(['e2e4','c7c5','g1f3','d7d6','d2d4','c5d4','f3d4','g8f6','b1c3'])),label:"Sicilian: Najdorf / Dragon / Scheveningen",weights:[['a7a6',35],['g7g6',20],['b8c6',15],['e7e6',20],['e7e5',10]]},
+  {key:bookKey(positionAfterOpening(['e2e4','c7c5','g1f3','b8c6','d2d4','c5d4','f3d4'])),label:"Sicilian: Sveshnikov / Classical / Taimanov",weights:[['g8f6',35],['d7d6',25],['e7e6',25],['g7g6',15]]},
+  {key:bookKey(positionAfterOpening(['e2e4','c7c5','g1f3','e7e6','d2d4','c5d4','f3d4'])),label:"Sicilian: Taimanov / Kan",weights:[['b8c6',40],['a7a6',35],['g8f6',25]]},
+  {key:bookKey(positionAfterOpening(['e2e4','c7c5','g1f3','d7d6','d2d4','c5d4','f3d4'])),label:"Sicilian: Open Sicilian",weights:[['g8f6',55],['b8c6',25],['g7g6',20]]},
+
+  // Other named defenses get their own branch choices.
+  {key:bookKey(positionAfterOpening(['e2e4','d7d5','e4d5'])),label:"Scandinavian: Modern / Classical",weights:[['d8d5',75],['g8f6',25]]},
+  {key:bookKey(positionAfterOpening(['d2d4','g8f6','c2c4','g7g6','b1c3'])),label:"King's Indian / Grünfeld",weights:[['f8g7',70],['d7d5',30]]},
+  {key:bookKey(positionAfterOpening(['d2d4','g8f6','c2c4','e7e6','b1c3'])),label:"Nimzo-Indian / Queen's Indian / QGD",weights:[['f8b4',45],['d7d5',35],['b7b6',15],['c7c5',5]]},
+  {key:bookKey(positionAfterOpening(['d2d4','g8f6','c2c4','e7e6','g1f3'])),label:"Queen's Indian / QGD",weights:[['b7b6',45],['d7d5',40],['c7c5',15]]}
+];
+function randomizedBookMove(p,book,roll=Math.random()) {
+  const node=RANDOM_OPENING_NODES.find(item=>item.key===bookKey(p));
+  if(!node) return null;
+  const available=node.weights.filter(([move,weight])=>weight>0&&book.some(item=>item.move===move)&&legal(p).some(m=>uci(m)===move));
+  const total=available.reduce((sum,item)=>sum+item[1],0);
+  if(!total) return null;
+  let target=Math.max(0,Math.min(0.999999999,roll))*total;
+  for(const [move,weight] of available) {
+    target-=weight;
+    if(target<0) {
+      const entry=book.find(item=>item.move===move);
+      return {move,name:node.label|| (entry?entry.name:'Opening repertoire'),weight};
+    }
+  }
+  const [move,weight]=available[available.length-1];
+  const entry=book.find(item=>item.move===move);
+  return {move,name:node.label|| (entry?entry.name:'Opening repertoire'),weight};
+}
+function principalVariation(positionState,tt,maxPlies=64) {
+  const p=clone(positionState), line=[], seen=new Set();
+  for(let ply=0;ply<maxPlies;ply++) {
+    const key=hash(p);
+    if(seen.has(key))break;
+    seen.add(key);
+    const entry=tt.get(key);
+    if(!entry||!entry.move)break;
+    const move=legal(p).find(m=>uci(m)===uci(entry.move));
+    if(!move)break;
+    line.push(uci(move));
+    const next=make(p,move);
+    if(!legal(next).length)return {line,checkmate:inCheck(next)};
+    Object.assign(p,next);
+  }
+  return {line,checkmate:false};
+}
+function bestMove(fen=START_FEN, options={}) {
+  const p=typeof fen==='string'?position(fen):clone(fen);
+  const endgame=gamePhase(p).phase<=8;
+  const requestedDepth=options.depth||5;
+  const maxDepth=Math.max(1,Math.min(requestedDepth+(endgame?1:0),options.maxDepth||12));
+  const ctx={nodes:0,repetitionHits:0,defenseExtensions:0,pathCounts:new Map(),maxNodes:Math.max(10000,options.maxNodes||160000),deadline:Date.now()+Math.max(250,options.timeMs||3500),onProgress:options.onProgress,fastMode:options.fastMode===true,depth:0,ttHits:0,nullCutoffs:0,
+    killers:Array.from({length:128},()=>[-1,-1]),history:new Int32Array(32768)};
+  const tt=new Map(); ctx.pathCounts.set(repetitionKey(p),1); let best=null, score=0, completedDepth=0, previousScore=0;
+  const legalRoot=legal(p), book=options.useBook===false?[]:bookMoves(p);
+  if(!legalRoot.length) return {move:null,score:inCheck(p)?-MATE:0,depth:0,nodes:0,fen:toFEN(p)};
+  let allowedMoves=legalRoot;
+  // Optional root restriction is used by move review to compare a played
+  // move against the unrestricted best move from the exact same position.
+  // It intentionally bypasses the opening book.
+  if(Array.isArray(options.searchMoves)) {
+    const requested=new Set(options.searchMoves);
+    allowedMoves=legalRoot.filter(m=>requested.has(uci(m)));
+    if(!allowedMoves.length)
+      return {move:null,score:0,depth:0,nodes:0,error:'No legal root move matched searchMoves',fen:toFEN(p)};
+  }
+  let openingPick=options.searchMoves?null:(options.useBook===false?null:randomizedBookMove(p,book));
+  if(openingPick) {
+    const selected=legalRoot.find(m=>uci(m)===openingPick.move);
+    if(selected) allowedMoves=[selected];
+    else openingPick=null;
+  }
+  if(!options.searchMoves && book.length && !openingPick) {
+    const bookSet=new Set(book.map(x=>x.move));
+    const preferred=legalRoot.filter(m=>bookSet.has(uci(m)));
+    if(preferred.length) allowedMoves=preferred;
+  }
+  for(let d=1;d<=maxDepth;d++) {
+    ctx.depth=d;
+    try {
+      let result;
+      if(d===1 || completedDepth===0) {
+        result=rootSearch(p,d,-Infinity,Infinity,tt,ctx,allowedMoves);
+      } else {
+        const window=35+Math.floor(d*3);
+        result=rootSearch(p,d,previousScore-window,previousScore+window,tt,ctx,allowedMoves);
+        if(result.score<=previousScore-window || result.score>=previousScore+window) {
+          result=rootSearch(p,d,-Infinity,Infinity,tt,ctx,allowedMoves);
+        }
+      }
+      if(!result.move) break;
+      best=result.move; score=result.score; previousScore=score; completedDepth=d;
+      if(Math.abs(score)>MATE-100)break;
+    } catch(error) {
+      if(error.message!=='WGE_SEARCH_LIMIT')throw error;
+      break;
+    }
+  }
+  const exposure=best?sacrificeExposure(p,best):null;
+  const sacrifice=best&&completedDepth>0?classifySacrifice(exposure,score,evaluate(p)):null;
+  const pv=best?principalVariation(p,tt):{line:[],checkmate:false};
+  const mateDistancePlies=Math.abs(score)>MATE-100?MATE-Math.abs(score):null;
+  const mateVerified=mateDistancePlies!==null&&pv.checkmate&&pv.line.length===mateDistancePlies;
+  return {move:best?uci(best):null,score,depth:completedDepth,nodes:ctx.nodes,repetitionHits:ctx.repetitionHits,defenseExtensions:ctx.defenseExtensions,openingChoice:openingPick?openingPick.name:null,
+    ttHits:ctx.ttHits,nullCutoffs:ctx.nullCutoffs,ttEntries:tt.size,
+    pv:pv.line,mateDistancePlies,mateVerified,
+    sacrifice,fen:toFEN(p)};
+}
+function toFEN(p) {
+  const rows=[];
+  for(let r=0;r<8;r++){let row='',empty=0;for(let f=0;f<8;f++){const pc=p.board[r*16+f];if(pc==='.')empty++;else{if(empty)row+=empty;empty=0;row+=pc;}}if(empty)row+=empty;rows.push(row);}
+  return rows.join('/')+' '+p.turn+' '+(p.castle||'-')+' '+(p.ep<0?'-':sqName(p.ep))+' '+p.half+' '+p.full;
+}
+function perft(p,depth) {
+  if(depth===0)return 1;
+  let n=0; for(const m of legal(p))n+=perft(make(p,m),depth-1); return n;
+}
+export const WGE = { name:'WannaChess Gambit Engine', version:'0.28.0', startFEN:START_FEN,
+  position, legalMoves:p=>legal(typeof p==='string'?position(p):p).map(m=>({...m,uci:uci(m)})),
+  play:(p,move)=>{const pos=typeof p==='string'?position(p):p;const m=legal(pos).find(x=>uci(x)===move);return m?make(pos,m):null;},
+  bestMove, evaluate, perft, toFEN,
+  openingLottery:(fen,roll=0.5)=>{const p=typeof fen==='string'?position(fen):clone(fen);return randomizedBookMove(p,bookMoves(p),roll);},
+  gameStatus:(fen,history=[])=>gameStatus(fen,history),
+  endgameInfo:fen=>{const p=typeof fen==='string'?position(fen):clone(fen);return {...gamePhase(p),zugzwangSensitive:zugzwangSensitive(p),insufficientMaterial:insufficientMaterial(p)};},
+  analyzeExchangeStrategy:(fen,move)=>{
+    const pos=typeof fen==='string'?position(fen):clone(fen);
+    const candidate=legal(pos).find(item=>uci(item)===move);
+    if(!candidate)return null;
+    const mas=exchangeStrategy(pos,candidate);
+    const positional=positionalExchangeIntel(pos,candidate,mas.see);
+    return {move,...mas,...positional};
+  },
+  analyzeDefenseThreats:fen=>{
+    const pos=typeof fen==='string'?position(fen):clone(fen);
+    const threats=defensiveCounterThreats(pos,pos.turn);
+    return {side:pos.turn,threats,extensionEligible:threats.length>0};
+  },
+  analyzeCCT:fen=>{
+    const pos=typeof fen==='string'?position(fen):clone(fen);
+    const side=pos.turn, checks=[],captures=[],threats=[],counterattacks=[],safeReplies=[];
+    for(const move of legal(pos)) {
+      const child=make(pos,move), id=uci(move);
+      const isCapture=pos.board[move.to]!=='.'||move.flags==='ep';
+      if(inCheck(child,child.turn))checks.push(id);
+      if(isCapture)captures.push({move:id,see:see(pos,move)});
+      const created=cctNewThreatTargets(pos,child,side);
+      if(created.length)threats.push({move:id,targets:created.map(x=>sqName(x.square))});
+      const counter=activeDefenseCounterThreatBonus(pos,child,side);
+      if(counter.counterattacked)counterattacks.push({move:id,attackersHit:counter.counterattacked,bonus:counter.bonus});
+      if(cctExposurePenalty(pos,child,side)===0)safeReplies.push(id);
+    }
+    return {side,checks,captures,threats,counterattacks,safeReplies};
+  },
+  analyzeTactics:(fen,move)=>{
+    const pos=typeof fen==='string'?position(fen):clone(fen);
+    const candidate=legal(pos).find(item=>uci(item)===move);
+    if(!candidate)return null;
+    const child=make(pos,candidate);
+    return {move,deflectionTargets:deflectionTargets(pos,child,pos.turn).map(sqName),
+      newPins:newlyCreatedPins(pos,child,pos.turn),
+      createsForcingThreat:createsForcingThreat(pos,child,pos.turn),
+      motifs:tacticalMotifReport(pos,child,candidate)};
+  },
+  analyzeSacrifice:(p,move,options={})=>{
+    const pos=typeof p==='string'?position(p):clone(p);
+    const m=legal(pos).find(x=>uci(x)===move);
+    if(!m)return null;
+    const side=pos.turn, child=make(pos,m);
+    const opponent=bestMove(child,{depth:options.depth||6,timeMs:options.timeMs||2500,maxNodes:options.maxNodes||120000,useBook:options.useBook!==false,fastMode:options.fastMode===true});
+    if(opponent.depth===0)return {label:'analysis-incomplete',sacrificeCp:0};
+    if(!opponent.move)return {label:'winning-tactic',sacrificeCp:0,compensationCp:null};
+    const replyMove=legal(child).find(x=>uci(x)===opponent.move);
+    if(!replyMove)return {label:'analysis-incomplete',sacrificeCp:0};
+    const afterReply=make(child,replyMove);
+    const loss=Math.max(0,materialFor(pos,side)-materialFor(afterReply,side));
+    if(loss<100) {
+      // A merely available capture is not proof of a sacrifice. If the
+      // opponent's best reply declines it, do not award a brilliant label.
+      const exposure=sacrificeExposure(pos,m);
+      return {label:'normal',sacrificeCp:exposure?exposure.gain:0,
+        materialLossCp:0,unacceptedExposure:!!exposure,
+        exposedPiece:exposure?exposure.piece:null,
+        continuationDepth:opponent.depth};
+    }
+    const continuation=bestMove(afterReply,{depth:options.depth||6,
+      timeMs:options.timeMs||2500,maxNodes:options.maxNodes||120000,useBook:options.useBook!==false,fastMode:options.fastMode===true});
+    if(continuation.depth===0)return {label:'analysis-incomplete',
+      sacrificeCp:loss,opponentCapture:opponent.move};
+    return classifySacrifice({gain:loss,piece:'material',reply:opponent.move},
+      continuation.score,evaluate(pos),loss);
+  } };
